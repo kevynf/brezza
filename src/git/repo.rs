@@ -1,12 +1,13 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::io::Read;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gix::bstr::{BString, ByteSlice};
 use gix::diff::index::ChangeRef;
-use gix::index::entry::Stage;
+use gix::index::entry::{Flags, Stage};
 use gix::object::tree::diff::ChangeDetached;
 use gix::refs::Category;
 use gix::revision::walk::Sorting;
@@ -580,7 +581,32 @@ impl Repo {
             FileSource::Staged => {
                 let head = self.repo.head_commit().ok().and_then(|c| c.tree().ok());
                 let old = entry(head.as_ref(), path)?;
-                let new = self.indexed(path)?;
+                let index = self.repo.index_or_empty()?;
+                let new = index.entry_by_path(path.as_bytes().as_bstr()).map(|e| e.id);
+                if old.is_none()
+                    && new.is_some()
+                    && let Some(head) = head.as_ref()
+                {
+                    let mut rewrite = None;
+                    self.repo.tree_index_status(
+                        &head.id,
+                        &index,
+                        None,
+                        gix::status::tree_index::TrackRenames::AsConfigured,
+                        |change, _, _| {
+                            if matches!(change, ChangeRef::Rewrite { .. })
+                                && change.location().as_bytes() == path.as_bytes()
+                            {
+                                rewrite = Some(staged(hash, &change));
+                                return Ok(ControlFlow::Break(()));
+                            }
+                            Ok(ControlFlow::Continue(()))
+                        },
+                    )?;
+                    if let Some(resolved) = rewrite {
+                        return Ok(resolved);
+                    }
+                }
                 let kind = match (old, new) {
                     (None, _) => ChangeKind::Added,
                     (_, None) => ChangeKind::Deleted,
@@ -591,6 +617,7 @@ impl Repo {
             FileSource::Unstaged | FileSource::Untracked | FileSource::Conflicted => {
                 let root = self.repo.workdir().ok_or_else(missing)?;
                 let (mut pipeline, index) = self.repo.filter_pipeline(None)?;
+                let indexed = index.entry_by_path(path.as_bytes().as_bstr());
                 let exists = root.join(path).exists();
                 let data = if exists {
                     worktree_file(&mut pipeline, &index, root, path)?
@@ -601,10 +628,15 @@ impl Repo {
                     FileSource::Untracked => (ChangeKind::Untracked, None),
                     FileSource::Conflicted => (
                         ChangeKind::Conflicted(self.conflict(path)?),
-                        self.indexed(path)?,
+                        indexed.map(|entry| entry.id),
                     ),
-                    _ if !exists => (ChangeKind::Deleted, self.indexed(path)?),
-                    _ => (ChangeKind::Modified, self.indexed(path)?),
+                    _ if !exists => (ChangeKind::Deleted, indexed.map(|entry| entry.id)),
+                    _ if indexed
+                        .is_some_and(|entry| entry.flags.contains(Flags::INTENT_TO_ADD)) =>
+                    {
+                        (ChangeKind::Added, None)
+                    }
+                    _ => (ChangeKind::Modified, indexed.map(|entry| entry.id)),
                 };
                 Resolved::new(hash, path.to_owned(), kind, old, Content::Data(data))
             }
@@ -638,14 +670,6 @@ impl Repo {
         paths.sort_unstable();
         paths.dedup();
         Ok(paths)
-    }
-
-    fn indexed(&self, path: &str) -> Result<Option<Oid>, GitError> {
-        Ok(self
-            .repo
-            .index_or_empty()?
-            .entry_by_path(path.as_bytes().as_bstr())
-            .map(|e| e.id))
     }
 
     fn conflict(&self, path: &str) -> Result<Conflict, GitError> {

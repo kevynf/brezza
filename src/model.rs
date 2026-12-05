@@ -112,21 +112,6 @@ pub struct FileDiff {
 }
 
 impl FileDiff {
-    pub fn change_starts(&self) -> Vec<usize> {
-        let DiffBody::Text(hunks) = &self.body else {
-            return Vec::new();
-        };
-        let Some(lines) = hunks.first().map(|h| &h.lines) else {
-            return Vec::new();
-        };
-        (0..lines.len())
-            .filter(|&i| {
-                lines[i].kind != LineKind::Context
-                    && (i == 0 || lines[i - 1].kind == LineKind::Context)
-            })
-            .collect()
-    }
-
     pub fn stats(&self) -> Option<(u32, u32)> {
         self.stats
     }

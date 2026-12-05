@@ -13,6 +13,8 @@ use super::repo::{Excludes, Repo};
 
 const DEBOUNCE: Duration = Duration::from_millis(150);
 
+pub type Wake = Arc<dyn Fn() + Send + Sync>;
+
 pub struct Reply {
     pub id: u64,
     pub result: Result<Response, GitError>,
@@ -23,10 +25,7 @@ pub struct Job<T> {
 }
 
 impl<T: Send + 'static> Job<T> {
-    pub fn spawn(
-        ctx: egui::Context,
-        work: impl FnOnce() -> Result<T, GitError> + Send + 'static,
-    ) -> Self {
+    pub fn spawn(wake: Wake, work: impl FnOnce() -> Result<T, GitError> + Send + 'static) -> Self {
         let (tx, rx) = mpsc::channel();
         thread::Builder::new()
             .name("brezza-git-job".to_owned())
@@ -36,7 +35,7 @@ impl<T: Send + 'static> Job<T> {
                     Err(payload) => Err(internal(payload)),
                 };
                 let _ = tx.send(result);
-                ctx.request_repaint();
+                wake();
             })
             .expect("spawn git job");
         Self { rx }
@@ -159,18 +158,18 @@ fn excluded(excludes: &mut Option<Excludes<'_>>, path: &Path, dir: bool) -> bool
 }
 
 impl Worker {
-    pub fn spawn(ctx: egui::Context, root: PathBuf) -> Self {
+    pub fn spawn(wake: Wake, root: PathBuf) -> Self {
         let (tx, messages) = mpsc::channel();
         let (writer, commands) = mpsc::channel();
         let (replies, rx) = mpsc::channel();
         {
-            let ctx = ctx.clone();
+            let wake = wake.clone();
             let reader = tx.clone();
             let root = root.clone();
             let replies = replies.clone();
             thread::Builder::new()
                 .name("brezza-git-write".to_owned())
-                .spawn(move || write(root, commands, reader, replies, ctx))
+                .spawn(move || write(root, commands, reader, replies, wake))
                 .expect("spawn git writer");
         }
         let events = tx.clone();
@@ -178,7 +177,7 @@ impl Worker {
         let slot = watchers.clone();
         thread::Builder::new()
             .name("brezza-git".to_owned())
-            .spawn(move || read(root, messages, events, slot, replies, ctx))
+            .spawn(move || read(root, messages, events, slot, replies, wake))
             .expect("spawn git reader");
         Self {
             tx,
@@ -236,7 +235,7 @@ fn write(
     commands: Receiver<(u64, Command)>,
     reader: Sender<Message>,
     replies: Sender<Reply>,
-    ctx: egui::Context,
+    wake: Wake,
 ) {
     while let Ok((id, command)) = commands.recv() {
         let result = match panic::catch_unwind(AssertUnwindSafe(|| cli::run(&root, &command))) {
@@ -245,7 +244,7 @@ fn write(
             Err(payload) => Err(internal(payload)),
         };
         let _ = replies.send(Reply { id, result });
-        ctx.request_repaint();
+        wake();
         let _ = reader.send(Message::Done);
     }
 }
@@ -256,17 +255,18 @@ fn read(
     events: Sender<Message>,
     watchers: Arc<Mutex<Vec<notify::RecommendedWatcher>>>,
     replies: Sender<Reply>,
-    ctx: egui::Context,
+    wake: Wake,
 ) {
     let reply = |id, result| {
         let _ = replies.send(Reply { id, result });
-        ctx.request_repaint();
+        wake();
     };
     let mut repo = match Repo::open(&root) {
         Ok(repo) => repo,
         Err(e) => return reply(0, Err(e)),
     };
     *watchers.lock().expect("watch slot") = watch(&repo.watch_roots(), events);
+    drop(watchers);
     let mut config = repo.config_mtime();
     while let Ok(first) = messages.recv() {
         let mut refresh = Refresh::default();
@@ -308,6 +308,7 @@ fn read(
                     };
                     Ok(Response::File {
                         source,
+                        contextual: contextual(&diff),
                         diff: Box::new(diff),
                         text,
                     })
@@ -321,6 +322,7 @@ fn read(
                     Response::Preview {
                         source,
                         generation,
+                        contextual: contextual(&diff),
                         diff: Box::new(diff),
                     }
                 }),
@@ -380,6 +382,12 @@ fn read(
             }
         }
     }
+}
+fn contextual(diff: &crate::model::FileDiff) -> Arc<Vec<crate::model::Hunk>> {
+    Arc::new(match &diff.body {
+        crate::model::DiffBody::Text(hunks) => crate::diff::contextual_hunks(hunks),
+        _ => Vec::new(),
+    })
 }
 
 fn guarded<T>(

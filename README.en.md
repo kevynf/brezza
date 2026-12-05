@@ -88,10 +88,9 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 ```
 
-After adding or removing `icons::*` references, run `uv run scripts/subset_icons.py` to regenerate `assets/lucide.ttf` and `src/ui/icons.rs`.
-
 ## Implementation
 
+- [`Rune`](https://github.com/anomalyco/rune) provides native GPU rendering and diff view virtualization. The interface uses `rune-kit` controls.
 - Repository history and objects are read with [`gix`](https://github.com/GitoxideLabs/gitoxide).
 - Writes go through the Git CLI, matching the behavior of the `git` commands users already know.
 - Repository reads, diffs, and syntax highlighting run on background threads to keep the UI responsive.
@@ -104,4 +103,4 @@ Bug reports and feature requests are welcome through [Issues](https://github.com
 
 This project is licensed under the [MIT License](LICENSE).
 
-The bundled Lucide icon font is distributed under the ISC license; see [`assets/LICENSE-lucide`](assets/LICENSE-lucide).
+See [`assets/LICENSE-lucide`](assets/LICENSE-lucide) for licensing and attribution for the bundled Lucide icons.

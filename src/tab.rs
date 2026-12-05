@@ -1,15 +1,20 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use rune::{Live, TextEdit};
+
 use crate::git::protocol::{Command, FileSource, GitError, PullMode, Request, ResetMode, Response};
 use crate::git::worker::Worker;
 use crate::model::{
-    CommitDetail, DiffBody, FileDiff, Head, History, Hunk, MAX_FILE, Oid, RefInfo, WorkingTree,
+    CommitDetail, DiffBody, FileDiff, Head, History, Hunk, LAZY_LIMIT, MAX_FILE, Oid, RefInfo,
+    WorkingTree, default_open,
 };
+use crate::settings::folds::{RepoFolds, SummaryArea};
 use crate::worktree::{read_file, worktree_path, write_file};
 
 const PREVIEW_DELAY: f64 = 0.18;
@@ -26,6 +31,7 @@ pub enum ListView {
     Files,
 }
 
+#[derive(Clone)]
 pub enum Dialog {
     Name {
         title: String,
@@ -47,7 +53,6 @@ pub enum Dialog {
     },
     Confirm {
         text: String,
-        icon: &'static str,
         button: String,
         danger: bool,
         command: Command,
@@ -58,6 +63,7 @@ pub enum Dialog {
     },
     Unsaved {
         paths: Vec<String>,
+        error: Option<String>,
     },
     Reload {
         path: String,
@@ -73,12 +79,15 @@ pub enum UnsavedChoice {
 
 enum Pending {
     Select(Selection),
+    FindCommit(Oid),
+    RevealCommit(Oid),
     CloseFile(String),
 }
 
 struct PendingCommand {
     id: u64,
     clear: Option<Vec<String>>,
+    commit_draft: Option<(String, bool)>,
 }
 
 enum CommandPolicy {
@@ -144,10 +153,12 @@ pub struct EditState {
     pub generation: u64,
     preview_state: PreviewState,
     pub preview: Option<Arc<Vec<Hunk>>>,
+    contextual: Option<Arc<Vec<Hunk>>>,
     disk: Option<DiskState>,
     pub disk_changed: bool,
+    pub disk_changed_dismissed: bool,
     pub preview_error: Option<GitError>,
-    pub rows: HashMap<u32, usize>,
+    pub(crate) inputs: HashMap<Range<usize>, TextEdit>,
     pub last_edit: f64,
 }
 
@@ -198,10 +209,12 @@ impl EditState {
             generation: 0,
             preview_state: PreviewState::Current,
             preview: Some(hunks),
+            contextual: None,
             disk: Some(disk),
             disk_changed: false,
+            disk_changed_dismissed: false,
             preview_error: None,
-            rows: HashMap::new(),
+            inputs: HashMap::new(),
             last_edit: 0.0,
         }
     }
@@ -209,17 +222,20 @@ impl EditState {
     fn load(&mut self, text: String, hunks: Arc<Vec<Hunk>>) {
         let disk = DiskState::from_bytes(Some(text.as_bytes()));
         let (text, crlf) = normalize(text);
-        self.text = text;
+        if self.text != text {
+            self.text = text;
+            self.generation += 1;
+            self.inputs.clear();
+        }
         self.saved = hash_text(&self.text);
         self.dirty = false;
         self.crlf = crlf;
         self.git_crlf = hunks_crlf(&hunks);
         self.disk = Some(disk);
         self.disk_changed = false;
+        self.disk_changed_dismissed = false;
         self.preview_error = None;
         self.preview_state = PreviewState::Current;
-        self.generation += 1;
-        self.rows.clear();
         self.set_preview(hunks);
     }
 
@@ -233,11 +249,12 @@ impl EditState {
         self.git_crlf = crlf;
         self.disk = Some(disk);
         self.disk_changed = false;
+        self.disk_changed_dismissed = false;
         self.preview_error = None;
         self.preview_state = PreviewState::Stale;
         self.generation += 1;
         self.preview = None;
-        self.rows.clear();
+        self.inputs.clear();
         self.last_edit = 0.0;
     }
 
@@ -261,7 +278,18 @@ impl EditState {
 
     fn set_preview(&mut self, hunks: Arc<Vec<Hunk>>) {
         self.preview = Some(hunks);
-        self.rows.clear();
+        {
+            self.contextual = None;
+        }
+    }
+    pub fn current_hunks(&self) -> Option<&[Hunk]> {
+        if !self.preview_current() {
+            return None;
+        }
+        self.contextual.as_deref().map(Vec::as_slice)
+    }
+    pub fn preview_current(&self) -> bool {
+        matches!(self.preview_state, PreviewState::Current)
     }
 
     pub fn output(&self) -> Cow<'_, str> {
@@ -339,9 +367,20 @@ pub struct OpenFile {
     pub edit_source: FileSource,
     pub diff: Option<FileDiff>,
     pub edit: Option<EditState>,
-    pub change: usize,
-    pub jump: Option<usize>,
+    pub change: Option<usize>,
+    pub jump: bool,
+    pub contextual: Option<Arc<Vec<Hunk>>>,
+    preferred_source: Option<FileSource>,
+    pub(crate) diff_scroll: [Live<[f32; 2]>; 2],
     request: Option<u64>,
+}
+
+impl OpenFile {
+    pub(crate) fn shows_editor(&self) -> bool {
+        self.edit.is_some()
+            && (self.preferred_source != Some(FileSource::Staged)
+                || self.source != FileSource::Staged)
+    }
 }
 
 pub struct RepoTab {
@@ -351,6 +390,7 @@ pub struct RepoTab {
     pub history: Option<Arc<History>>,
     pub working: Option<Arc<WorkingTree>>,
     pub refs_by_commit: HashMap<Oid, Vec<RefInfo>>,
+    pub file_list_revision: u64,
     pub selection: Selection,
     pub detail: Option<CommitDetail>,
     detail_request: u64,
@@ -362,10 +402,14 @@ pub struct RepoTab {
     pub filter: String,
     filtered: Option<(String, Vec<usize>)>,
     searched: String,
-    match_at: Option<usize>,
+    search_match: Option<(Oid, usize)>,
     pub view: ListView,
     pub open_files: Vec<OpenFile>,
     pub active_file: Option<String>,
+    pub(crate) folds: RepoFolds,
+    pub(crate) overview_scroll: HashMap<Selection, Live<f32>>,
+    pub(crate) history_scroll: Live<f32>,
+    pub(crate) search_scroll: Live<f32>,
     pub scroll_to: Option<usize>,
     pub dialog: Option<Dialog>,
     unsaved: Option<Pending>,
@@ -378,8 +422,13 @@ pub struct RepoTab {
 }
 
 impl RepoTab {
-    pub fn open(ctx: &egui::Context, path: PathBuf) -> Self {
-        let mut worker = Worker::spawn(ctx.clone(), path.clone());
+    pub(crate) fn open(
+        wake: crate::git::worker::Wake,
+        path: PathBuf,
+        folds: RepoFolds,
+        history_scroll: f32,
+    ) -> Self {
+        let mut worker = Worker::spawn(wake, path.clone());
         worker.send(Request::Refresh);
         Self {
             name: path
@@ -391,6 +440,7 @@ impl RepoTab {
             history: None,
             working: None,
             refs_by_commit: HashMap::new(),
+            file_list_revision: 0,
             selection: Selection::Working,
             detail: None,
             detail_request: 0,
@@ -402,10 +452,14 @@ impl RepoTab {
             filter: String::new(),
             filtered: None,
             searched: String::new(),
-            match_at: None,
+            search_match: None,
             view: ListView::Commits,
             open_files: Vec::new(),
             active_file: None,
+            folds,
+            overview_scroll: HashMap::from([(Selection::Working, Live::new(0.0))]),
+            history_scroll: Live::new(history_scroll),
+            search_scroll: Live::new(0.0),
             scroll_to: None,
             dialog: None,
             unsaved: None,
@@ -418,8 +472,9 @@ impl RepoTab {
         }
     }
 
-    pub fn poll(&mut self, ctx: &egui::Context) {
+    pub fn poll(&mut self, now: f64) -> (bool, Option<Duration>) {
         let replies: Vec<_> = self.worker.poll().collect();
+        let changed = !replies.is_empty();
         for reply in replies {
             let id = reply.id;
             let preview = self.previews.remove(&id);
@@ -432,37 +487,64 @@ impl RepoTab {
                 Ok(Response::History(history)) => self.set_history(history),
                 Ok(Response::Working(working)) => self.set_working(working),
                 Ok(Response::Commit(detail)) if id == self.detail_request => {
+                    self.folds
+                        .import_summary(SummaryArea::Commit, &detail.files);
                     self.detail = Some(*detail);
+                    self.file_list_revision += 1;
                     self.prune_hunks();
                 }
                 Ok(Response::Commit(_)) => {}
-                Ok(Response::File { source, diff, text }) => {
-                    self.apply_file(id, source, *diff, text);
+                Ok(Response::File {
+                    source,
+                    diff,
+                    text,
+                    contextual,
+                }) => {
+                    self.apply_file(id, source, *diff, text, contextual);
                 }
                 Ok(Response::Preview {
                     source,
                     generation,
                     diff,
-                }) => self.apply_preview(id, source, generation, *diff),
+                    contextual,
+                }) => self.apply_preview(id, source, generation, *diff, contextual),
                 Ok(Response::Hunks { version, hunks }) => {
                     self.hunks_requested.remove(&version);
                     self.hunks.insert(version, hunks);
                 }
                 Ok(Response::Paths { commit, paths }) => {
                     self.all_paths = Some((commit, paths));
+                    self.file_list_revision += 1;
                 }
                 Ok(Response::Done) => {
-                    if let Some(paths) = pending.and_then(|pending| pending.clear) {
+                    let Some(pending) = pending else {
+                        continue;
+                    };
+                    if let Some(paths) = pending.clear {
                         self.clear_edits(&paths);
+                    }
+                    if let Some((message, amend)) = pending.commit_draft
+                        && self.message == message
+                        && self.amend == amend
+                    {
+                        self.message.clear();
+                        self.amend = false;
                     }
                 }
                 Err(error) => self.fail(id, preview, error),
             }
         }
-        self.schedule_previews(ctx);
+        (changed, self.schedule_previews(now))
     }
 
-    fn apply_file(&mut self, id: u64, source: FileSource, diff: FileDiff, text: Option<String>) {
+    fn apply_file(
+        &mut self,
+        id: u64,
+        source: FileSource,
+        diff: FileDiff,
+        text: Option<String>,
+        contextual: Arc<Vec<Hunk>>,
+    ) {
         let hunks = match &diff.body {
             DiffBody::Text(hunks) => Some(hunks.clone()),
             _ => None,
@@ -487,10 +569,17 @@ impl RepoTab {
         }
         file.request = None;
         if file.diff.is_none() {
-            file.change = 0;
-            file.jump = diff.change_starts().first().copied();
+            file.change = None;
+            file.jump = true;
         }
+        let version_changed = file
+            .diff
+            .as_ref()
+            .is_none_or(|previous| previous.version != diff.version);
         file.diff = Some(diff);
+        {
+            file.contextual = Some(contextual.clone());
+        }
         if !is_editable_source(source) {
             if file.edit.as_ref().is_some_and(|edit| edit.dirty) {
                 if let Some(editable) = editable
@@ -513,6 +602,9 @@ impl RepoTab {
                     Some(text) => edit.disk != Some(DiskState::from_bytes(Some(text.as_bytes()))),
                     None => edit.disk.is_some(),
                 };
+                if !edit.disk_changed || version_changed {
+                    edit.disk_changed_dismissed = false;
+                }
             }
             if let Some(editable) = editable
                 && file.edit_source != editable
@@ -526,13 +618,18 @@ impl RepoTab {
         }
         match (text, hunks) {
             (Some(text), Some(hunks)) => {
-                match file.edit.take() {
+                let edit = match file.edit.take() {
                     Some(mut edit) => {
                         edit.load(text, hunks);
-                        file.edit = Some(edit);
+                        edit
                     }
-                    None => file.edit = Some(EditState::new(text, hunks)),
-                }
+                    None => EditState::new(text, hunks),
+                };
+                let edit = EditState {
+                    contextual: Some(contextual),
+                    ..edit
+                };
+                file.edit = Some(edit);
                 file.edit_source = source;
             }
             _ => {
@@ -542,7 +639,14 @@ impl RepoTab {
         }
     }
 
-    fn apply_preview(&mut self, id: u64, source: FileSource, generation: u64, diff: FileDiff) {
+    fn apply_preview(
+        &mut self,
+        id: u64,
+        source: FileSource,
+        generation: u64,
+        diff: FileDiff,
+        contextual: Arc<Vec<Hunk>>,
+    ) {
         let Some(file) = self.open_files.iter_mut().find(|file| {
             file.edit.as_ref().is_some_and(|edit| {
                 matches!(edit.preview_state, PreviewState::Sent { id: sent, .. } if sent == id)
@@ -575,6 +679,9 @@ impl RepoTab {
         match diff.body {
             DiffBody::Text(hunks) => {
                 edit.set_preview(hunks);
+                {
+                    edit.contextual = Some(contextual);
+                }
                 edit.preview_state = PreviewState::Current;
             }
             DiffBody::TooLarge => {
@@ -628,8 +735,8 @@ impl RepoTab {
         }
     }
 
-    fn schedule_previews(&mut self, ctx: &egui::Context) {
-        let now = ctx.input(|input| input.time);
+    fn schedule_previews(&mut self, now: f64) -> Option<Duration> {
+        let mut next: Option<Duration> = None;
         let worker = &mut self.worker;
         for file in &mut self.open_files {
             let Some(edit) = &mut file.edit else {
@@ -645,7 +752,8 @@ impl RepoTab {
             }
             let wait = PREVIEW_DELAY - (now - edit.last_edit);
             if wait > 0.0 {
-                ctx.request_repaint_after(Duration::from_secs_f64(wait));
+                let wait = Duration::from_secs_f64(wait);
+                next = Some(next.map_or(wait, |previous| previous.min(wait)));
                 continue;
             }
             let id = worker.send(Request::Preview {
@@ -661,9 +769,11 @@ impl RepoTab {
             };
             self.previews.insert(id);
         }
+        next
     }
 
     fn set_history(&mut self, history: Arc<History>) {
+        self.folds.import_refs(&history);
         self.refs_by_commit.clear();
         for r in &history.refs {
             self.refs_by_commit
@@ -673,9 +783,21 @@ impl RepoTab {
         }
         self.filtered = None;
         self.history = Some(history);
+        self.prune_hunks();
     }
 
     fn set_working(&mut self, working: Arc<WorkingTree>) {
+        for (area, files) in [
+            (SummaryArea::Conflicted, working.conflicts.as_slice()),
+            (SummaryArea::Unstaged, working.unstaged.as_slice()),
+            (SummaryArea::Staged, working.staged.as_slice()),
+            (SummaryArea::Untracked, working.untracked.as_slice()),
+        ] {
+            self.folds.import_summary(area, files);
+        }
+        if working.in_progress.is_some() {
+            self.amend = false;
+        }
         let prepared = working
             .in_progress
             .as_ref()
@@ -700,6 +822,9 @@ impl RepoTab {
             None => {}
         }
         self.working = Some(working);
+        if self.selection == Selection::Working {
+            self.file_list_revision += 1;
+        }
         self.prune_hunks();
         if self.paths_requested == Some(None) {
             self.paths_requested = None;
@@ -712,25 +837,123 @@ impl RepoTab {
         }
     }
 
-    fn prune_hunks(&mut self) {
-        let mut versions = HashSet::new();
-        if let Some(w) = &self.working {
-            for file in w
-                .conflicts
-                .iter()
-                .chain(&w.unstaged)
-                .chain(&w.staged)
-                .chain(&w.untracked)
-            {
-                versions.insert(file.version);
+    pub fn busy(&self) -> bool {
+        !self.pending.is_empty() || (self.history.is_none() && !self.not_repo)
+    }
+
+    pub fn cached_hunks(&self, version: u64) -> Option<&[Hunk]> {
+        self.hunks.get(&version).map(|hunks| hunks.as_slice())
+    }
+
+    pub fn summary_groups(&self) -> impl Iterator<Item = (FileSource, &[FileDiff])> {
+        let mut groups = [None; 4];
+        match self.selection {
+            Selection::Working => {
+                if let Some(work) = &self.working {
+                    groups = [
+                        Some((FileSource::Conflicted, work.conflicts.as_slice())),
+                        Some((FileSource::Unstaged, work.unstaged.as_slice())),
+                        Some((FileSource::Staged, work.staged.as_slice())),
+                        Some((FileSource::Untracked, work.untracked.as_slice())),
+                    ];
+                }
+            }
+            Selection::Commit(id) => {
+                if let Some(detail) = &self.detail {
+                    groups[0] = Some((FileSource::Commit(id), detail.files.as_slice()));
+                }
             }
         }
-        if let Some(d) = &self.detail {
-            versions.extend(d.files.iter().map(|file| file.version));
+        groups
+            .into_iter()
+            .flatten()
+            .filter(|(_, files)| !files.is_empty())
+    }
+
+    pub fn summary_section_open(&self, source: FileSource, count: usize) -> bool {
+        self.folds
+            .sections
+            .get(&SummaryArea::from(source))
+            .copied()
+            .unwrap_or(matches!(source, FileSource::Commit(_)) || count <= LAZY_LIMIT)
+    }
+
+    pub fn set_summary_section_open(&mut self, source: FileSource, open: bool) {
+        self.folds.sections.insert(source.into(), open);
+    }
+
+    pub fn summary_file_open(&self, source: FileSource, file: &FileDiff, total: usize) -> bool {
+        self.folds
+            .files
+            .get(&SummaryArea::from(source))
+            .and_then(|files| files.get(&file.path))
+            .copied()
+            .unwrap_or_else(|| default_open(total, file.stats()))
+    }
+
+    pub fn set_summary_file_open(&mut self, source: FileSource, path: String, open: bool) {
+        self.folds
+            .files
+            .entry(source.into())
+            .or_default()
+            .insert(path, open);
+    }
+
+    pub fn set_summary_folds(&mut self, open: bool) {
+        for (source, files) in self
+            .summary_groups()
+            .map(|(source, files)| {
+                (
+                    source,
+                    files
+                        .iter()
+                        .map(|file| file.path.clone())
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect::<Vec<_>>()
+        {
+            self.folds
+                .files
+                .entry(source.into())
+                .or_default()
+                .extend(files.into_iter().map(|path| (path, open)));
         }
-        self.hunks.retain(|version, _| versions.contains(version));
-        self.hunks_requested
-            .retain(|version| versions.contains(version));
+    }
+
+    pub fn summary_hunks<'a>(&'a self, file: &'a FileDiff) -> Option<&'a [Hunk]> {
+        self.file_hunks(file).map(|hunks| hunks.as_slice())
+    }
+
+    pub fn file_hunks<'a>(&'a self, file: &'a FileDiff) -> Option<&'a Arc<Vec<Hunk>>> {
+        match &file.body {
+            DiffBody::Text(hunks) => Some(hunks),
+            DiffBody::Pending => self.hunks.get(&file.version),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn missing_summary_hunks(&self) -> impl Iterator<Item = (FileSource, &FileDiff)> {
+        let total = self.summary_groups().map(|(_, files)| files.len()).sum();
+        self.summary_groups()
+            .filter(|&(source, files)| self.summary_section_open(source, files.len()))
+            .flat_map(|(source, files)| files.iter().map(move |file| (source, file)))
+            .filter(move |&(source, file)| {
+                matches!(file.body, DiffBody::Pending)
+                    && !self.hunks.contains_key(&file.version)
+                    && self.summary_file_open(source, file, total)
+            })
+    }
+
+    pub fn request_summary_hunks(&mut self) {
+        let requested: Vec<_> = self
+            .missing_summary_hunks()
+            .filter(|(_, file)| !self.hunks_requested.contains(&file.version))
+            .map(|(source, file)| (source, file.clone()))
+            .collect();
+        for (source, file) in requested {
+            self.hunks(source, &file);
+        }
     }
 
     pub fn hunks(&mut self, source: FileSource, file: &FileDiff) -> Option<Arc<Vec<Hunk>>> {
@@ -750,8 +973,25 @@ impl RepoTab {
         None
     }
 
-    pub fn busy(&self) -> bool {
-        !self.pending.is_empty() || (self.history.is_none() && !self.not_repo)
+    fn prune_hunks(&mut self) {
+        let mut versions = HashSet::new();
+        if let Some(working) = &self.working {
+            versions.extend(
+                working
+                    .conflicts
+                    .iter()
+                    .chain(&working.unstaged)
+                    .chain(&working.staged)
+                    .chain(&working.untracked)
+                    .map(|file| file.version),
+            );
+        }
+        if let Some(detail) = &self.detail {
+            versions.extend(detail.files.iter().map(|file| file.version));
+        }
+        self.hunks.retain(|version, _| versions.contains(version));
+        self.hunks_requested
+            .retain(|version| versions.contains(version));
     }
 
     pub fn refresh(&mut self) {
@@ -766,6 +1006,21 @@ impl RepoTab {
             }
         }
         self.worker.send(Request::Refresh);
+    }
+
+    pub fn open_error(&self) -> Option<&GitError> {
+        self.error.as_ref().filter(|_| self.history.is_none())
+    }
+
+    pub fn unavailable(&self) -> bool {
+        self.not_repo || self.open_error().is_some()
+    }
+
+    pub(crate) fn retry_open(&mut self, wake: crate::git::worker::Wake) {
+        self.worker = Worker::spawn(wake, self.path.clone());
+        self.not_repo = false;
+        self.error = None;
+        self.refresh();
     }
 
     pub fn pull(&mut self) {
@@ -836,8 +1091,7 @@ impl RepoTab {
     }
 
     pub fn integrate(&mut self, command: Command) {
-        let dirty = self.working.as_ref().is_some_and(|w| !w.is_clean());
-        if dirty {
+        if self.has_uncommitted_changes() {
             self.dialog = Some(Dialog::Autostash {
                 command,
                 autostash: true,
@@ -856,9 +1110,15 @@ impl RepoTab {
                 return;
             }
         };
+        let commit_draft =
+            matches!(&command, Command::Commit { .. }).then(|| (self.message.clone(), self.amend));
         self.error = None;
         let id = self.worker.send(Request::Run(command));
-        self.pending.push(PendingCommand { id, clear });
+        self.pending.push(PendingCommand {
+            id,
+            clear,
+            commit_draft,
+        });
     }
 
     fn apply_policy(&mut self, policy: CommandPolicy) -> Result<Option<Vec<String>>, GitError> {
@@ -901,17 +1161,29 @@ impl RepoTab {
     }
 
     pub fn has_dirty(&self) -> bool {
-        self.open_files
-            .iter()
-            .any(|file| file.edit.as_ref().is_some_and(|edit| edit.dirty))
+        self.dirty_files().next().is_some()
     }
 
-    fn dirty_paths(&self) -> Vec<String> {
+    pub fn has_uncommitted_changes(&self) -> bool {
+        self.has_dirty()
+            || self
+                .working
+                .as_ref()
+                .is_some_and(|working| !working.is_clean())
+    }
+
+    pub fn dirty_count(&self) -> usize {
+        self.dirty_files().count()
+    }
+
+    fn dirty_files(&self) -> impl Iterator<Item = &OpenFile> {
         self.open_files
             .iter()
             .filter(|file| file.edit.as_ref().is_some_and(|edit| edit.dirty))
-            .map(|file| file.path.clone())
-            .collect()
+    }
+
+    fn dirty_paths(&self) -> Vec<String> {
+        self.dirty_files().map(|file| file.path.clone()).collect()
     }
 
     pub fn save_dirty(&mut self) -> Result<(), GitError> {
@@ -951,6 +1223,7 @@ impl RepoTab {
         };
         if edit.disk != Some(state) && !overwrite {
             edit.disk_changed = true;
+            edit.disk_changed_dismissed = false;
             return Err(GitError::new(format!(
                 "{path}: {}",
                 crate::fl!("file-changed-on-disk")
@@ -963,6 +1236,7 @@ impl RepoTab {
         edit.set_saved();
         edit.disk = Some(disk);
         edit.disk_changed = false;
+        edit.disk_changed_dismissed = false;
         edit.preview_error = None;
         if matches!(edit.preview_state, PreviewState::Failed) {
             edit.preview_state = PreviewState::Stale;
@@ -1010,53 +1284,59 @@ impl RepoTab {
         Ok(())
     }
 
-    fn discard_dirty(&mut self) {
-        let paths = self.dirty_paths();
-        for path in &paths {
-            if let Some(file) = self.open_files.iter_mut().find(|file| file.path == *path) {
-                file.edit = None;
-            }
-        }
-        for path in paths {
-            self.load_file(&path);
-        }
-    }
-
     pub fn resolve_unsaved(&mut self, choice: UnsavedChoice) {
-        match choice {
-            UnsavedChoice::Cancel => {
-                self.unsaved = None;
-                return;
-            }
-            UnsavedChoice::Save => {
-                if let Err(error) = self.save_dirty() {
-                    self.error = Some(error);
-                    self.dialog = Some(Dialog::Unsaved {
-                        paths: self.dirty_paths(),
-                    });
-                    return;
-                }
-            }
-            UnsavedChoice::Discard => self.discard_dirty(),
+        let Some(Dialog::Unsaved { mut paths, .. }) = self.dialog.take() else {
+            return;
+        };
+        if choice == UnsavedChoice::Save
+            && let Err(error) = self.save_dirty_paths(&paths)
+        {
+            let dirty = self.dirty_paths();
+            paths.retain(|path| dirty.contains(path));
+            self.dialog = Some(Dialog::Unsaved {
+                paths,
+                error: Some(error.message),
+            });
+            return;
         }
-        match self.unsaved.take() {
-            Some(Pending::Select(selection)) => self.select_now(selection),
-            Some(Pending::CloseFile(path)) => self.close_now(&path),
-            None => {}
+        let pending = self.unsaved.take();
+        if choice != UnsavedChoice::Cancel {
+            match pending {
+                Some(Pending::Select(selection)) => self.select_now(selection),
+                Some(Pending::FindCommit(id)) => {
+                    self.visible_commits();
+                    let at = self.commit_indices().and_then(|indices| {
+                        self.history.as_ref().and_then(|history| {
+                            indices
+                                .iter()
+                                .position(|&index| history.commits[index].id == id)
+                        })
+                    });
+                    self.select_now(Selection::Commit(id));
+                    self.search_match = at.map(|at| (id, at));
+                    self.scroll_to = at.map(|at| at + 1);
+                }
+                Some(Pending::RevealCommit(id)) => self.reveal_now(id),
+                Some(Pending::CloseFile(path)) => self.close_now(&path),
+                None => {}
+            }
         }
     }
 
     pub fn select(&mut self, selection: Selection) {
-        if self.selection == selection {
-            return;
+        if self.selection != selection && !self.prompt_unsaved(Pending::Select(selection)) {
+            self.select_now(selection);
         }
+    }
+
+    fn prompt_unsaved(&mut self, pending: Pending) -> bool {
         let paths = self.dirty_paths();
-        if !paths.is_empty() {
-            self.unsaved = Some(Pending::Select(selection));
-            self.dialog = Some(Dialog::Unsaved { paths });
-            return;
+        if paths.is_empty() {
+            return false;
         }
-        self.select_now(selection);
+        self.unsaved = Some(pending);
+        self.dialog = Some(Dialog::Unsaved { paths, error: None });
+        true
     }
 
     fn select_now(&mut self, selection: Selection) {
@@ -1065,6 +1345,9 @@ impl RepoTab {
             self.active_file = None;
         }
         self.selection = selection;
+        self.overview_scroll
+            .entry(selection)
+            .or_insert_with(|| Live::new(0.0));
         if let Selection::Commit(id) = selection
             && self.detail.as_ref().is_none_or(|d| d.id != id)
         {
@@ -1118,7 +1401,17 @@ impl RepoTab {
     }
 
     fn load_file(&mut self, path: &str) {
-        let source = self.source_for(path);
+        let source = self
+            .open_files
+            .iter()
+            .find(|file| file.path == path)
+            .and_then(|file| file.preferred_source)
+            .filter(|source| {
+                self.summary_groups().any(|(area, files)| {
+                    area == *source && files.iter().any(|file| file.path == path)
+                })
+            })
+            .unwrap_or_else(|| self.source_for(path));
         let editable = self.editable_source(path);
         let id = self.worker.send(Request::File {
             source,
@@ -1149,8 +1442,13 @@ impl RepoTab {
         }
     }
 
-    pub fn open_file(&mut self, path: &str) {
-        if !self.open_files.iter().any(|f| f.path == path) {
+    pub fn open_file_in(&mut self, path: &str, preferred_source: Option<FileSource>) {
+        if let Some(file) = self.open_files.iter_mut().find(|file| file.path == path) {
+            if file.preferred_source != preferred_source {
+                file.preferred_source = preferred_source;
+                self.load_file(path);
+            }
+        } else {
             let source = self.source_for(path);
             self.open_files.push(OpenFile {
                 path: path.to_owned(),
@@ -1158,8 +1456,11 @@ impl RepoTab {
                 edit_source: source,
                 diff: None,
                 edit: None,
-                change: 0,
-                jump: None,
+                change: None,
+                jump: false,
+                contextual: None,
+                preferred_source,
+                diff_scroll: std::array::from_fn(|_| Live::new([0.0, 0.0])),
                 request: None,
             });
             self.load_file(path);
@@ -1200,6 +1501,7 @@ impl RepoTab {
             self.unsaved = Some(Pending::CloseFile(path.to_owned()));
             self.dialog = Some(Dialog::Unsaved {
                 paths: vec![path.to_owned()],
+                error: None,
             });
             return;
         }
@@ -1214,8 +1516,19 @@ impl RepoTab {
     }
 
     pub fn reveal(&mut self, id: Oid) {
+        if self.selection != Selection::Commit(id) && self.prompt_unsaved(Pending::RevealCommit(id))
+        {
+            return;
+        }
+        self.reveal_now(id);
+    }
+
+    fn reveal_now(&mut self, id: Oid) {
+        self.view = ListView::Commits;
         self.filter.clear();
-        self.select(Selection::Commit(id));
+        if self.selection != Selection::Commit(id) {
+            self.select_now(Selection::Commit(id));
+        }
         if let Some(history) = &self.history {
             self.scroll_to = history
                 .commits
@@ -1236,10 +1549,17 @@ impl RepoTab {
         let history = self.history.as_ref()?;
         let query = self.filter.trim().to_lowercase();
         if query.is_empty() {
+            self.searched.clear();
+            self.search_match = None;
             return None;
         }
+        if query != self.searched {
+            self.searched.clone_from(&query);
+            self.search_match = None;
+            self.scroll_to = Some(0);
+        }
         if self.filtered.as_ref().is_none_or(|(q, _)| *q != query) {
-            let hits = history
+            let hits: Vec<_> = history
                 .commits
                 .iter()
                 .enumerate()
@@ -1250,24 +1570,45 @@ impl RepoTab {
                 })
                 .map(|(i, _)| i)
                 .collect();
+            if let Some((id, previous)) = self.search_match {
+                let at = hits
+                    .iter()
+                    .position(|&index| history.commits[index].id == id);
+                self.search_match = at.map(|at| (id, at));
+                if let Some(at) = at
+                    && at != previous
+                    && self.selection == Selection::Commit(id)
+                {
+                    self.scroll_to = Some(at + 1);
+                }
+            }
             self.filtered = Some((query, hits));
-        }
-        let (query, _) = self.filtered.as_ref()?;
-        if *query != self.searched {
-            self.searched = query.clone();
-            self.match_at = None;
-            self.scroll_to = Some(0);
         }
         self.filtered.as_ref().map(|(_, hits)| hits.as_slice())
     }
 
-    pub fn match_position(&mut self) -> Option<(Option<usize>, usize)> {
-        let total = self.visible_commits()?.len();
-        Some((self.match_at.map(|m| m + 1), total))
+    pub fn commit_indices(&self) -> Option<&[usize]> {
+        if self.filter.trim().is_empty() {
+            return None;
+        }
+        self.filtered
+            .as_ref()
+            .map(|(_, indices)| indices.as_slice())
+    }
+
+    pub fn match_position(&self) -> Option<(Option<usize>, usize)> {
+        let count = self.commit_indices()?.len();
+        Some((
+            self.search_match
+                .filter(|&(_, index)| index < count)
+                .map(|(_, index)| index + 1),
+            count,
+        ))
     }
 
     pub fn next_match(&mut self, step: isize) {
-        let Some(hits) = self.visible_commits().map(<[usize]>::to_vec) else {
+        self.visible_commits();
+        let Some(hits) = self.commit_indices() else {
             return;
         };
         if hits.is_empty() {
@@ -1275,15 +1616,19 @@ impl RepoTab {
         }
         let len = hits.len() as isize;
         let at = self
-            .match_at
-            .map_or(if step < 0 { len - 1 } else { 0 }, |m| {
-                (m as isize + step).rem_euclid(len)
-            });
-        self.match_at = Some(at as usize);
-        let index = hits[at as usize];
-        if let Some(id) = self.history.as_ref().map(|h| h.commits[index].id) {
-            self.select(Selection::Commit(id));
+            .search_match
+            .map_or(if step < 0 { len - 1 } else { 0 }, |(_, at)| {
+                (at as isize + step).rem_euclid(len)
+            }) as usize;
+        let Some(id) = self.history.as_ref().map(|h| h.commits[hits[at]].id) else {
+            return;
+        };
+        let selection = Selection::Commit(id);
+        if self.selection != selection && self.prompt_unsaved(Pending::FindCommit(id)) {
+            return;
         }
-        self.scroll_to = Some(at as usize + 1);
+        self.select_now(selection);
+        self.search_match = Some((id, at));
+        self.scroll_to = Some(at + 1);
     }
 }

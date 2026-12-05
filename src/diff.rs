@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -362,8 +363,17 @@ fn tokens(text: &str) -> Vec<(usize, &str)> {
 }
 
 pub fn hunk_patch(path: &str, hunk: &Hunk) -> String {
-    let mut out = format!(
-        "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -{},{} +{},{} @@\n",
+    let mut out = format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n");
+    append_hunk(&mut out, hunk);
+    out
+}
+
+fn append_hunk(out: &mut String, hunk: &Hunk) {
+    use std::fmt::Write;
+
+    let _ = writeln!(
+        out,
+        "@@ -{},{} +{},{} @@",
         hunk.old_start, hunk.old_len, hunk.new_start, hunk.new_len
     );
     for l in &hunk.lines {
@@ -378,5 +388,45 @@ pub fn hunk_patch(path: &str, hunk: &Hunk) -> String {
             out.push_str("\\ No newline at end of file\n");
         }
     }
-    out
+}
+pub(crate) fn contextual_hunks(hunks: &[Hunk]) -> Vec<Hunk> {
+    let context = CONTEXT as usize;
+    let mut result = Vec::new();
+    for hunk in hunks {
+        let mut ranges: Vec<Range<usize>> = Vec::new();
+        for (index, line) in hunk.lines.iter().enumerate() {
+            if line.kind == LineKind::Context {
+                continue;
+            }
+            let start = index.saturating_sub(context);
+            let end = (index + 1 + context).min(hunk.lines.len());
+            match ranges.last_mut() {
+                Some(last) if start <= last.end => last.end = end,
+                _ => ranges.push(start..end),
+            }
+        }
+        let mut old = hunk.old_start - u32::from(hunk.old_len != 0);
+        let mut new = hunk.new_start - u32::from(hunk.new_len != 0);
+        let mut cursor = 0;
+        for range in ranges {
+            for line in &hunk.lines[cursor..range.start] {
+                old += u32::from(line.old_no.is_some());
+                new += u32::from(line.new_no.is_some());
+            }
+            let lines = &hunk.lines[range.clone()];
+            let old_len = lines.iter().filter(|line| line.old_no.is_some()).count() as u32;
+            let new_len = lines.iter().filter(|line| line.new_no.is_some()).count() as u32;
+            result.push(Hunk {
+                old_start: old + u32::from(old_len != 0),
+                new_start: new + u32::from(new_len != 0),
+                old_len,
+                new_len,
+                lines: lines.to_vec(),
+            });
+            old += old_len;
+            new += new_len;
+            cursor = range.end;
+        }
+    }
+    result
 }

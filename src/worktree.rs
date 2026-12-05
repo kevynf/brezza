@@ -5,6 +5,16 @@ use crate::git::protocol::GitError;
 
 static TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
+pub fn url_name(url: &str) -> String {
+    let url = url.trim().trim_end_matches(['/', '\\']);
+    let name = url.rsplit(['/', '\\', ':']).next().unwrap_or_default();
+    name.strip_suffix(".git").unwrap_or(name).to_owned()
+}
+
+pub fn exists_non_empty(path: &Path) -> bool {
+    path.exists() && !std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none())
+}
+
 pub fn read_file(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
     match std::fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),

@@ -58,11 +58,13 @@ pub enum Response {
         source: FileSource,
         diff: Box<FileDiff>,
         text: Option<String>,
+        contextual: Arc<Vec<Hunk>>,
     },
     Preview {
         source: FileSource,
         generation: u64,
         diff: Box<FileDiff>,
+        contextual: Arc<Vec<Hunk>>,
     },
     Hunks {
         version: u64,

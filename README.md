@@ -88,10 +88,9 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 ```
 
-新增或移除 `icons::*` 图标引用后，运行 `uv run scripts/subset_icons.py` 重新生成 `assets/lucide.ttf` 与 `src/ui/icons.rs`。
-
 ## 实现
 
+- 界面使用 [`Rune`](https://github.com/anomalyco/rune) 进行原生 GPU 渲染和差异视图的虚拟化，控件由 `rune-kit` 提供。
 - 使用 [`gix`](https://github.com/GitoxideLabs/gitoxide) 读取仓库历史和对象。
 - 写操作统一通过 Git CLI 执行，行为与用户熟悉的 `git` 命令保持一致。
 - 仓库读取、diff 和语法高亮在后台线程执行，避免阻塞界面。
@@ -104,4 +103,4 @@ cargo clippy --all-targets -- -D warnings
 
 本项目采用 [MIT](LICENSE) 许可证。
 
-内置的 Lucide 图标字体使用 ISC 许可证，见 [`assets/LICENSE-lucide`](assets/LICENSE-lucide)。
+内置 Lucide 图标的许可证和署名见 [`assets/LICENSE-lucide`](assets/LICENSE-lucide)。

@@ -1,1432 +1,1231 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::OnceLock;
 
-use egui::{
-    Align, CentralPanel, Id, Key, KeyboardShortcut, Label, Layout, Modal, Modifiers, Panel,
-    RichText, ThemePreference,
+use rune::{
+    App, AppHandle, AppSpec, CloseResponse, Cx, El, FileDialogOptions, Key, KeyEvent, Pixels,
+    ScrollSpec, TextEdit, Tx, Waker, col, el, row, text,
 };
-use serde::{Deserialize, Serialize};
+use rune_kit::{Button, Kit, SplitPane};
 
-use crate::git::cli;
-use crate::git::protocol::{Command, GitError, PullMode, Recovery, ResetMode};
-use crate::git::worker::Job;
-use crate::model::{Head, Oid, RefKind};
-use crate::tab::{Dialog, NameAction, PushTarget, RepoTab, UnsavedChoice};
-use crate::ui::{chrome, commits, detail, sidebar, theme};
-use crate::ui::{fonts, icons};
-use crate::{fl, i18n, window_icon};
+use crate::design::{size, space};
+use crate::git::protocol::FileSource;
+use crate::git::worker::Wake;
+use crate::model::{Conflict, FileDiff, LAZY_LIMIT};
+use crate::settings::{Settings, Theme, storage, window::SavedWindow};
+use crate::tab::{ListView, OpenFile, RepoTab, Selection};
+use crate::{fl, i18n, lucide};
 
-const PALETTE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::P);
-const OPEN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
-const REFRESH: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::F5);
+mod chrome;
+mod dialogs;
+mod diff;
+mod edit;
+mod files;
+mod graph_view;
+mod history;
+mod menus;
+mod refs;
+mod tools;
+mod working;
 
-#[derive(Serialize, Deserialize)]
-#[serde(default)]
-struct Settings {
-    repos: Vec<PathBuf>,
-    active: usize,
-    recent: Vec<PathBuf>,
-    language: Option<String>,
-    sidebar: bool,
-}
+use chrome::{
+    Tab, button, disclosure_icon, icon_button, pane, pane_header, row_action, tab_close,
+    tab_content,
+};
 
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            repos: Vec::new(),
-            active: 0,
-            recent: Vec::new(),
-            language: None,
-            sidebar: true,
-        }
+const WINDOW_SIZE: (f32, f32) = (1280.0, 800.0);
+const GAP: f32 = crate::design::space::M;
+const PADDING: f32 = crate::design::space::L;
+const REPOSITORY_TABS: &str = "repository-tabs";
+const FILE_TABS: &str = "file-tabs";
+
+fn color_scheme(theme: Theme) -> rune::ColorScheme {
+    match theme {
+        Theme::System => rune::ColorScheme::System,
+        Theme::Light => rune::ColorScheme::Light,
+        Theme::Dark => rune::ColorScheme::Dark,
     }
 }
 
-#[derive(Clone)]
-enum Action {
-    Run(Command),
-    Pull,
-    Push,
-    Reveal(Oid),
-    Open,
-    OpenPath(PathBuf),
-    Refresh,
-    ToggleSidebar,
-    Palette,
-    Language(&'static str),
-    Activate(usize),
-    Close(usize),
-    NewTab,
-    StashDialog,
-    Clone,
-    CloneStart { url: String, dir: PathBuf },
-    NewRepo,
-    Init(PathBuf),
-    InitHere,
-    DismissJob,
-    PickParent,
-    ClearRecent,
+#[derive(Default)]
+struct State {
+    app_handle: Option<AppHandle<State>>,
+    #[cfg(windows)]
+    window_icons: crate::window_icon::WindowIcons,
+    start_path: Option<PathBuf>,
+    wake: Option<Wake>,
+    tabs: Vec<Page>,
+    settings: Settings,
+    settings_path: Option<PathBuf>,
+    read_diff: Option<diff::ReadOnly>,
+    editor: Option<edit::Editor>,
+    diff_viewport: diff::Viewport,
+    search: TextEdit,
+    shown_history: Option<PathBuf>,
+    revealed_repository_tab: Option<(usize, usize)>,
+    revealed_file_tab: Option<(String, usize)>,
+    dialog_field: TextEdit,
+    commit_message: TextEdit,
+    menu: Option<menus::Open>,
+    file_action_menu: Option<menus::FileMenu>,
+    tool_dialog: Option<tools::Panel>,
+    palette: TextEdit,
+    palette_selection: usize,
+    clone_form: tools::CloneForm,
+    title: String,
+    files: files::FileList,
+    now: f64,
+    closing: bool,
+    exit_error: Option<String>,
 }
 
 enum Page {
     Welcome,
     Repo(Box<RepoTab>),
-    Job(Box<JobPage>),
+    Job(tools::JobPage),
 }
 
 impl Page {
     fn repo(&self) -> Option<&RepoTab> {
         match self {
-            Page::Welcome | Page::Job(_) => None,
-            Page::Repo(tab) => Some(tab),
+            Self::Repo(tab) => Some(tab),
+            _ => None,
         }
     }
 
     fn repo_mut(&mut self) -> Option<&mut RepoTab> {
         match self {
-            Page::Welcome | Page::Job(_) => None,
-            Page::Repo(tab) => Some(tab),
+            Self::Repo(tab) => Some(tab),
+            _ => None,
         }
     }
 }
 
-struct JobPage {
-    title: String,
-    hint: String,
-    path: PathBuf,
-    job: Option<Job<()>>,
-    error: Option<GitError>,
-}
-
-impl JobPage {
-    fn clone(ctx: &egui::Context, url: String, path: PathBuf) -> Self {
-        let name = file_name(&path);
-        let title = fl!("cloning", name = name.as_str());
-        let hint = url.clone();
-        let target = path.clone();
-        let job = Job::spawn(ctx.clone(), move || cli::clone(&url, &target));
-        Self {
-            title,
-            hint,
-            path,
-            job: Some(job),
-            error: None,
-        }
-    }
-
-    fn init(ctx: &egui::Context, path: PathBuf) -> Self {
-        let name = file_name(&path);
-        let title = fl!("initializing", name = name.as_str());
-        let hint = path.display().to_string();
-        let target = path.clone();
-        let job = Job::spawn(ctx.clone(), move || cli::init(&target));
-        Self {
-            title,
-            hint,
-            path,
-            job: Some(job),
-            error: None,
-        }
-    }
-}
-
-fn file_name(path: &Path) -> String {
-    path.file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.display().to_string())
-}
-
-#[derive(Default)]
-struct CloneDialog {
-    url: String,
-    parent: Option<PathBuf>,
-    name: String,
-    name_edited: bool,
-}
-
-#[derive(Default)]
-struct ExitDialog {
-    error: Option<GitError>,
-}
-
-enum ExitChoice {
-    Save,
-    Discard,
-    Cancel,
-}
-
-struct Palette {
-    query: String,
-    selected: usize,
-}
-
-pub struct App {
-    settings: Settings,
-    tabs: Vec<Page>,
-    palette: Option<Palette>,
-    clone: Option<CloneDialog>,
-    exit: Option<ExitDialog>,
-    closing: bool,
-    title: String,
-    icon_dark: Option<bool>,
-}
-
-impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        theme::install(&cc.egui_ctx);
-        egui_extras::install_image_loaders(&cc.egui_ctx);
-        window_icon::use_app_icon_for_taskbar(cc);
-        fonts::install(&cc.egui_ctx);
-        let settings: Settings = cc
-            .storage
-            .and_then(|s| eframe::get_value(s, eframe::APP_KEY))
-            .unwrap_or_default();
+impl State {
+    fn init() -> Self {
+        let (settings, settings_path) = storage::paths().map_or_else(
+            || (Settings::default(), None),
+            |(preview, legacy)| {
+                let settings = storage::load(&preview, &legacy).unwrap_or_default();
+                (settings, Some(preview))
+            },
+        );
         i18n::init(settings.language.as_deref());
-        let mut tabs: Vec<Page> = settings
-            .repos
-            .iter()
-            .filter(|p| p.exists())
-            .map(|p| Page::Repo(Box::new(RepoTab::open(&cc.egui_ctx, p.clone()))))
-            .collect();
-        if tabs.is_empty() {
-            tabs.push(Page::Welcome);
-        }
-        let mut app = Self {
+        Self {
             settings,
-            tabs,
-            palette: None,
-            clone: None,
-            exit: None,
-            closing: false,
-            title: String::new(),
-            icon_dark: None,
-        };
-        if let Some(path) = std::env::args_os().nth(1) {
-            let path = PathBuf::from(path);
-            app.apply(
-                &cc.egui_ctx,
-                Action::OpenPath(std::path::absolute(&path).unwrap_or(path)),
-            );
+            settings_path,
+            start_path: std::env::args_os().nth(1).map(PathBuf::from),
+            ..Self::default()
         }
-        app
     }
 
-    fn repo(&mut self) -> Option<&mut RepoTab> {
+    fn setup(&mut self, waker: Waker) {
+        let active = self.settings.active;
+        let mut restored = 0;
+        self.tabs = self
+            .settings
+            .repos
+            .clone()
+            .into_iter()
+            .enumerate()
+            .filter(|(_, path)| path.exists())
+            .map(|(index, path)| {
+                restored += usize::from(index < active);
+                self.repository_page(waker.clone(), path)
+            })
+            .collect();
+        if self.tabs.is_empty() {
+            self.tabs.push(Page::Welcome);
+        }
+        self.wake = Some(waker);
+        self.activate(restored.min(self.tabs.len() - 1));
+        if let Some(path) = self.start_path.take() {
+            self.open(path);
+        }
+    }
+
+    fn open(&mut self, path: PathBuf) {
+        if let Some(wake) = &self.wake {
+            let path = std::path::absolute(&path).unwrap_or(path);
+            let active = self.settings.active;
+            let welcome = matches!(self.tabs.get(active), Some(Page::Welcome));
+            let existing = self
+                .tabs
+                .iter()
+                .position(|page| page.repo().is_some_and(|tab| tab.path == path));
+            if let Some(index) = existing {
+                if welcome {
+                    self.tabs.remove(active);
+                }
+                self.activate(index - usize::from(welcome && active < index));
+                if self.tab().is_some_and(RepoTab::unavailable) {
+                    self.refresh_repository();
+                }
+            } else {
+                let page = self.repository_page(wake.clone(), path.clone());
+                self.open_page(page);
+            }
+            self.remember(path);
+        }
+    }
+
+    fn repository_page(&mut self, wake: Waker, path: PathBuf) -> Page {
+        let folds = self.settings.repo_folds.remove(&path).unwrap_or_default();
+        let history_scroll = self
+            .settings
+            .history_scroll
+            .remove(&path)
+            .filter(|offset| offset.is_finite() && *offset > 0.0)
+            .unwrap_or_default();
+        Page::Repo(Box::new(RepoTab::open(wake, path, folds, history_scroll)))
+    }
+
+    fn open_page(&mut self, page: Page) {
+        let active = self.settings.active;
+        if matches!(self.tabs.get(active), Some(Page::Welcome)) {
+            self.tabs[active] = page;
+            self.activate(active);
+        } else {
+            self.tabs.push(page);
+            self.activate(self.tabs.len() - 1);
+        }
+    }
+
+    fn remember(&mut self, path: PathBuf) {
+        self.settings.recent.retain(|recent| recent != &path);
+        self.settings.recent.insert(0, path);
+        self.settings.recent.truncate(10);
+    }
+
+    fn new_tab(&mut self) {
+        self.tabs.push(Page::Welcome);
+        self.activate(self.tabs.len() - 1);
+    }
+
+    fn activate(&mut self, index: usize) {
+        if let Some(editor) = self.editor.take()
+            && let Some(tab) = self.tab_mut()
+        {
+            edit::remember_inputs(editor, tab);
+        }
+        self.settings.active = index;
+        self.revealed_file_tab = None;
+        self.read_diff = None;
+        self.diff_viewport = diff::Viewport::default();
+        self.menu = None;
+        self.file_action_menu = None;
+        self.files.invalidate();
+        self.search = TextEdit::new(self.tab().map_or("", |tab| tab.filter.as_str()));
+        self.commit_message = TextEdit::new(self.tab().map_or("", |tab| tab.message.as_str()));
+    }
+
+    fn tab(&self) -> Option<&RepoTab> {
+        self.tabs.get(self.settings.active).and_then(Page::repo)
+    }
+
+    fn tab_mut(&mut self) -> Option<&mut RepoTab> {
         self.tabs
             .get_mut(self.settings.active)
             .and_then(Page::repo_mut)
     }
 
-    fn dirty_files(&self) -> usize {
-        self.tabs
-            .iter()
-            .filter_map(Page::repo)
-            .map(|tab| {
-                tab.open_files
-                    .iter()
-                    .filter(|file| file.edit.as_ref().is_some_and(|edit| edit.dirty))
-                    .count()
-            })
-            .sum()
+    fn pick_folder(tx: &mut Tx, title: String, accept: impl FnOnce(&mut State, PathBuf) + 'static) {
+        tx.open_folder(
+            FileDialogOptions {
+                title,
+                ..FileDialogOptions::default()
+            },
+            move |state, result, _| {
+                if let Ok(Some(path)) = result {
+                    accept(state, path);
+                }
+            },
+        );
     }
 
-    fn save_all_dirty(&mut self) -> Option<GitError> {
-        for tab in self.tabs.iter_mut().filter_map(Page::repo_mut) {
-            if !tab.has_dirty() {
-                continue;
-            }
-            if let Err(error) = tab.save_dirty() {
-                tab.error = Some(error.clone());
-                return Some(error);
-            }
-        }
-        None
+    fn pick_repository(&mut self, tx: &mut Tx) {
+        Self::pick_folder(tx, fl!("open-repository"), Self::open);
     }
 
-    fn discard_all_dirty(&mut self) {
-        for tab in self.tabs.iter_mut().filter_map(Page::repo_mut) {
-            for file in &mut tab.open_files {
-                if file.edit.as_ref().is_some_and(|edit| edit.dirty) {
-                    file.edit = None;
-                }
-            }
-        }
-    }
-
-    fn intercept_close(&mut self, ctx: &egui::Context) {
-        if !self.closing && ctx.input(|i| i.viewport().close_requested()) && self.dirty_files() > 0
-        {
-            let first = self.exit.is_none();
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            if first {
-                let hidden = ctx.input(|i| {
-                    let viewport = i.viewport();
-                    viewport.visible() == Some(false) || viewport.minimized == Some(true)
-                });
-                if hidden {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                }
-            }
-            self.exit.get_or_insert_with(ExitDialog::default);
-        }
-    }
-
-    fn apply(&mut self, ctx: &egui::Context, action: Action) {
-        match action {
-            Action::Run(command) => {
-                if let Some(tab) = self.repo() {
-                    tab.run(command);
-                }
-            }
-            Action::Pull => {
-                if let Some(tab) = self.repo() {
-                    tab.pull();
-                }
-            }
-            Action::Push => {
-                if let Some(tab) = self.repo() {
-                    tab.push();
-                }
-            }
-            Action::Reveal(id) => {
-                if let Some(tab) = self.repo() {
-                    tab.reveal(id);
-                }
-            }
-            Action::Open => {
-                if let Some(path) = rfd::FileDialog::new().pick_folder() {
-                    self.apply(ctx, Action::OpenPath(path));
-                }
-            }
-            Action::OpenPath(path) => {
-                let active = self.settings.active;
-                let welcome = matches!(self.tabs.get(active), Some(Page::Welcome));
-                let existing = self
-                    .tabs
-                    .iter()
-                    .position(|p| p.repo().is_some_and(|t| t.path == path));
-                self.settings.active = match existing {
-                    Some(i) if welcome => {
-                        self.tabs.remove(active);
-                        if i > active { i - 1 } else { i }
-                    }
-                    Some(i) => i,
-                    None => {
-                        let page = Page::Repo(Box::new(RepoTab::open(ctx, path.clone())));
-                        if welcome {
-                            self.tabs[active] = page;
-                            active
-                        } else {
-                            self.tabs.push(page);
-                            self.tabs.len() - 1
-                        }
-                    }
-                };
-                self.remember(path);
-            }
-            Action::Refresh => {
-                if let Some(tab) = self.repo() {
-                    tab.refresh();
-                }
-            }
-            Action::ToggleSidebar => self.settings.sidebar = !self.settings.sidebar,
-            Action::Palette => {
-                self.palette = Some(Palette {
-                    query: String::new(),
-                    selected: 0,
-                })
-            }
-            Action::Language(language) => {
-                i18n::set(language);
-                self.settings.language = Some(language.to_owned());
-            }
-            Action::Activate(i) => self.settings.active = i,
-            Action::Close(i) => {
-                let blocked = if let Some(Page::Repo(tab)) = self.tabs.get_mut(i)
-                    && tab.has_dirty()
-                {
-                    match tab.save_dirty() {
-                        Ok(()) => false,
-                        Err(error) => {
-                            tab.error = Some(error);
-                            true
-                        }
-                    }
-                } else {
-                    false
-                };
-                if !blocked {
-                    self.tabs.remove(i);
-                    if self.settings.active >= i && self.settings.active > 0 {
-                        self.settings.active -= 1;
-                    }
-                    if self.tabs.is_empty() {
-                        self.tabs.push(Page::Welcome);
-                    }
-                } else {
-                    self.settings.active = i.min(self.tabs.len().saturating_sub(1));
-                }
-            }
-            Action::NewTab => {
-                self.tabs.push(Page::Welcome);
-                self.settings.active = self.tabs.len() - 1;
-            }
-            Action::StashDialog => {
-                if let Some(tab) = self.repo() {
-                    tab.dialog = Some(Dialog::Stash {
-                        message: String::new(),
-                        include_untracked: true,
-                    });
-                }
-            }
-            Action::Clone => self.clone = Some(CloneDialog::default()),
-            Action::CloneStart { url, dir } => {
-                self.open_job(Page::Job(Box::new(JobPage::clone(ctx, url, dir))));
-            }
-            Action::NewRepo => {
-                if let Some(path) = rfd::FileDialog::new().pick_folder() {
-                    self.apply(ctx, Action::Init(path));
-                }
-            }
-            Action::Init(path) => {
-                self.open_job(Page::Job(Box::new(JobPage::init(ctx, path))));
-            }
-            Action::InitHere => {
-                let path = self
-                    .tabs
-                    .get(self.settings.active)
-                    .and_then(Page::repo)
-                    .map(|tab| tab.path.clone());
-                if let Some(path) = path {
-                    self.tabs[self.settings.active] = Page::Job(Box::new(JobPage::init(ctx, path)));
-                }
-            }
-            Action::DismissJob => {
-                if let Some(Page::Job(page)) = self.tabs.get_mut(self.settings.active) {
-                    page.error = None;
-                }
-            }
-            Action::PickParent => {
-                if let (Some(dialog), Some(path)) =
-                    (&mut self.clone, rfd::FileDialog::new().pick_folder())
-                {
-                    dialog.parent = Some(path);
-                }
-            }
-            Action::ClearRecent => self.settings.recent.clear(),
-        }
-    }
-
-    fn remember(&mut self, path: PathBuf) {
-        self.settings.recent.retain(|p| *p != path);
-        self.settings.recent.insert(0, path);
-        self.settings.recent.truncate(10);
-    }
-
-    fn open_job(&mut self, page: Page) {
-        let active = self.settings.active;
-        if matches!(self.tabs.get(active), Some(Page::Welcome)) {
-            self.tabs[active] = page;
-        } else {
-            self.tabs.push(page);
-            self.settings.active = self.tabs.len() - 1;
-        }
-    }
-
-    fn poll_jobs(&mut self, ctx: &egui::Context) {
-        let mut finished = Vec::new();
-        for (i, page) in self.tabs.iter_mut().enumerate() {
-            let Page::Job(job) = page else {
-                continue;
-            };
-            if let Some(result) = job.job.as_ref().and_then(Job::poll) {
-                finished.push((i, job.path.clone(), result));
-            }
-        }
-        for (i, path, result) in finished {
-            match result {
-                Ok(()) => {
-                    self.tabs[i] = Page::Repo(Box::new(RepoTab::open(ctx, path.clone())));
-                    self.remember(path);
-                }
-                Err(error) => {
-                    if let Page::Job(job) = &mut self.tabs[i] {
-                        job.job = None;
-                        job.error = Some(error);
-                    }
-                }
-            }
-        }
-    }
-
-    fn palette_entries(&self) -> Vec<(String, Action)> {
-        let mut entries = vec![
-            (fl!("open-repository"), Action::Open),
-            (fl!("clone-repository"), Action::Clone),
-            (fl!("new-repository"), Action::NewRepo),
-            (fl!("toggle-sidebar"), Action::ToggleSidebar),
-        ];
-        if let Some(tab) = self.tabs.get(self.settings.active).and_then(Page::repo) {
-            entries.extend([
-                (fl!("refresh"), Action::Refresh),
-                (fl!("fetch"), Action::Run(Command::Fetch)),
-                (fl!("pull"), Action::Pull),
-                (fl!("push"), Action::Push),
-                (
-                    fl!("stash-push"),
-                    Action::Run(Command::StashPush {
-                        message: None,
-                        include_untracked: true,
-                    }),
-                ),
-                (fl!("stash-pop"), Action::Run(Command::StashPop)),
-            ]);
-            if let Some(history) = &tab.history {
-                for r in history.refs.iter().filter(|r| r.kind == RefKind::Local) {
-                    entries.push((
-                        format!("{}: {}", fl!("checkout"), r.name),
-                        Action::Run(Command::Checkout(r.name.clone())),
-                    ));
-                }
-            }
-        }
-        for (code, name) in i18n::LANGUAGES {
-            entries.push((
-                format!("{}: {name}", fl!("language")),
-                Action::Language(code),
-            ));
-        }
-        entries
-    }
-
-    fn top_bar(&mut self, ui: &mut egui::Ui) -> Option<Action> {
-        let mut action = None;
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let languages: Vec<(&str, Option<String>)> = i18n::LANGUAGES
-                .iter()
-                .map(|(_, name)| (*name, None))
-                .collect();
-            let width = chrome::segmented_width(ui, &languages);
-            chrome::popover(ui, icons::SETTINGS, fl!("settings"), width, |ui| {
-                let themes = [
-                    (ThemePreference::System, icons::MONITOR, fl!("theme-system")),
-                    (ThemePreference::Light, icons::SUN, fl!("theme-light")),
-                    (ThemePreference::Dark, icons::MOON, fl!("theme-dark")),
-                ];
-                let current = ui.ctx().options(|o| o.theme_preference);
-                let options: Vec<(&str, Option<String>)> = themes
-                    .iter()
-                    .map(|(_, icon, tip)| (*icon, Some(tip.clone())))
-                    .collect();
-                let selected = themes.iter().position(|t| t.0 == current).unwrap_or(0);
-                chrome::menu_heading(ui, fl!("theme"));
-                if let Some(i) = chrome::segmented(ui, &options, selected, true) {
-                    ui.ctx().set_theme(themes[i].0);
-                }
-                chrome::menu_separator(ui);
-                let selected = i18n::LANGUAGES
-                    .iter()
-                    .position(|(code, _)| i18n::current() == *code)
-                    .unwrap_or(0);
-                chrome::menu_heading(ui, fl!("language"));
-                if let Some(i) = chrome::segmented(ui, &languages, selected, true) {
-                    action = Some(Action::Language(i18n::LANGUAGES[i].0));
-                }
-            });
-
-            if let Some(tab) = self.tabs.get(self.settings.active).and_then(Page::repo)
-                && !tab.not_repo
-            {
-                chrome::bar_separator(ui);
-                chrome::menu(ui, icons::ARCHIVE, fl!("stash"), |ui| {
-                    if chrome::menu_item(ui, fl!("stash-push")).clicked() {
-                        action = Some(Action::Run(Command::StashPush {
-                            message: None,
-                            include_untracked: true,
-                        }));
-                    }
-                    if chrome::menu_item(ui, fl!("stash-push-custom")).clicked() {
-                        action = Some(Action::StashDialog);
-                    }
-                    if chrome::menu_item(ui, fl!("stash-pop")).clicked() {
-                        action = Some(Action::Run(Command::StashPop));
-                    }
-                });
-                for (icon, label, bar_action) in [
-                    (icons::ARROW_UP_FROM_LINE, fl!("push"), Action::Push),
-                    (icons::ARROW_DOWN_TO_LINE, fl!("pull"), Action::Pull),
-                    (icons::REFRESH_CW, fl!("fetch"), Action::Run(Command::Fetch)),
-                ] {
-                    if chrome::icon(ui, icon, label).clicked() {
-                        action = Some(bar_action);
-                    }
-                }
-                if tab.busy() {
-                    chrome::spinner(ui);
-                }
-                let head = tab.history.as_ref().and_then(|h| match &h.head {
-                    Head::Branch(name) => h.local(name).map(|r| {
-                        (
-                            icons::GIT_BRANCH,
-                            name.clone(),
-                            r.target,
-                            r.upstream.clone(),
-                        )
-                    }),
-                    Head::Detached(id) => Some((
-                        icons::GIT_COMMIT_HORIZONTAL,
-                        id.to_hex_with_len(8).to_string(),
-                        *id,
-                        None,
-                    )),
-                    Head::Unborn => None,
-                });
-                if let Some((icon, label, id, upstream)) = head {
-                    chrome::bar_separator(ui);
-                    let hint = label.clone();
-                    if chrome::button_truncated(
-                        ui,
-                        chrome::Kind::Ghost,
-                        icon,
-                        label,
-                        theme::size::BRANCH_MAX,
-                    )
-                    .on_hover_text(hint)
-                    .clicked()
-                    {
-                        action = Some(Action::Reveal(id));
-                    }
-                    if let Some(upstream) = upstream {
-                        chrome::divergence(ui, &upstream);
-                    }
-                }
-            }
-
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                if chrome::icon(ui, icons::PANEL_LEFT, fl!("toggle-sidebar")).clicked() {
-                    action = Some(Action::ToggleSidebar);
-                }
-                ui.add_space(theme::space::S);
-                let only = self.tabs.len() == 1;
-                let tabs: Vec<chrome::Tab> = self
-                    .tabs
-                    .iter()
-                    .enumerate()
-                    .map(|(i, page)| {
-                        let (icon, label, hint) = match page {
-                            Page::Welcome => (Some(icons::HOUSE), fl!("new-tab"), None),
-                            Page::Repo(tab) => (
-                                Some(icons::FOLDER_GIT_2),
-                                tab.name.clone(),
-                                Some(tab.path.display().to_string()),
-                            ),
-                            Page::Job(job) => (
-                                Some(icons::FOLDER_GIT_2),
-                                job.title.clone(),
-                                Some(job.hint.clone()),
-                            ),
-                        };
-                        chrome::Tab {
-                            icon,
-                            label,
-                            hint,
-                            selected: i == self.settings.active,
-                            closable: !(only && matches!(page, Page::Welcome)),
-                            pinned: false,
-                        }
-                    })
-                    .collect();
-                let reserve = theme::size::CONTROL + theme::space::M;
-                let max = (ui.available_width() - reserve).max(0.0);
-                ui.scope(|ui| {
-                    ui.set_max_width(max);
-                    match chrome::tabs(ui, &tabs) {
-                        Some(chrome::TabAction::Select(i)) => action = Some(Action::Activate(i)),
-                        Some(chrome::TabAction::Close(i)) => action = Some(Action::Close(i)),
-                        None => {}
-                    }
-                });
-                if chrome::icon(ui, icons::PLUS, fl!("new-tab")).clicked() {
-                    action = Some(Action::NewTab);
-                }
-            });
-        });
-        action
-    }
-
-    fn welcome(&self, ui: &mut egui::Ui) -> Option<Action> {
-        let mut action = None;
-        ui.vertical_centered(|ui| {
-            ui.add_space(ui.available_height() * 0.3);
-            chrome::logo(ui);
-            ui.add_space(theme::space::XL);
-            let width = theme::size::PAGE_ACTION;
-            let open = fl!("open-repository");
-            if chrome::button_sized(ui, chrome::Kind::Primary, icons::FOLDER_OPEN, open, width)
-                .clicked()
-            {
-                action = Some(Action::Open);
-            }
-            ui.add_space(theme::space::M);
-            if chrome::text_button_sized(
-                ui,
-                chrome::Kind::Secondary,
-                fl!("clone-repository"),
-                width,
-            )
-            .clicked()
-            {
-                action = Some(Action::Clone);
-            }
-            ui.add_space(theme::space::S);
-            if chrome::text_button_sized(ui, chrome::Kind::Secondary, fl!("new-repository"), width)
-                .clicked()
-            {
-                action = Some(Action::NewRepo);
-            }
-            if self.settings.recent.is_empty() {
-                return;
-            }
-            ui.add_space(theme::space::XL);
-            let size = egui::vec2(theme::size::DIALOG, 0.0);
-            ui.allocate_ui_with_layout(size, Layout::top_down(Align::Min), |ui| {
-                chrome::section(ui, fl!("recent-repositories"), None, |ui| {
-                    if chrome::icon(ui, icons::TRASH_2, fl!("clear-recent")).clicked() {
-                        action = Some(Action::ClearRecent);
-                    }
-                });
-                ui.spacing_mut().item_spacing.y = 0.0;
-                for path in &self.settings.recent {
-                    let name = path.file_name().map_or_else(
-                        || path.display().to_string(),
-                        |n| n.to_string_lossy().into(),
-                    );
-                    let full = path.display().to_string();
-                    let row = chrome::list_row(ui, false, |ui| {
-                        chrome::object_label(ui, icons::FOLDER_GIT_2, None, &name, Some(&full));
-                    });
-                    if row.clicked() {
-                        action = Some(Action::OpenPath(path.clone()));
-                    }
-                }
-            });
-        });
-        action
-    }
-
-    fn palette(&mut self, ctx: &egui::Context) -> Option<Action> {
-        let entries = self.palette_entries();
-        let palette = self.palette.as_mut()?;
-        let query = palette.query.to_lowercase();
-        let matches: Vec<&(String, Action)> = entries
-            .iter()
-            .filter(|(label, _)| label.to_lowercase().contains(&query))
-            .collect();
-        palette.selected = palette.selected.min(matches.len().saturating_sub(1));
-        let mut chosen = None;
-        let response = Modal::new(Id::unique("command-palette")).show(ctx, |ui| {
-            ui.set_width(theme::size::PALETTE);
-            let edit = chrome::input(ui, &mut palette.query, fl!("type-command"));
-            edit.request_focus();
-            ui.input_mut(|i| {
-                if i.consume_key(Modifiers::NONE, Key::ArrowDown) {
-                    palette.selected = (palette.selected + 1).min(matches.len().saturating_sub(1));
-                }
-                if i.consume_key(Modifiers::NONE, Key::ArrowUp) {
-                    palette.selected = palette.selected.saturating_sub(1);
-                }
-                if i.consume_key(Modifiers::NONE, Key::Enter) {
-                    chosen = matches.get(palette.selected).map(|(_, a)| a.clone());
-                }
-            });
-            egui::ScrollArea::vertical()
-                .max_height(theme::size::PALETTE_LIST)
-                .show(ui, |ui| {
-                    ui.add_space(theme::space::S);
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    for (i, (label, entry)) in matches.iter().enumerate() {
-                        let response = chrome::list_row(ui, i == palette.selected, |ui| {
-                            ui.add(
-                                egui::Label::new(label.as_str())
-                                    .truncate()
-                                    .selectable(false),
-                            );
-                        });
-                        if i == palette.selected {
-                            response.scroll_to_me(None);
-                        }
-                        if response.clicked() {
-                            chosen = Some(entry.clone());
-                        }
-                    }
-                });
-        });
-        if chosen.is_some() || response.should_close() {
-            self.palette = None;
-        }
-        chosen
-    }
-
-    fn clone_dialog(&mut self, ctx: &egui::Context) -> Option<Action> {
-        let dialog = self.clone.as_mut()?;
-        let mut chosen = None;
-        let mut pick = false;
-        let mut close = false;
-        let response = Modal::new(Id::unique("clone-dialog")).show(ctx, |ui| {
-            let p = theme::palette(ui.visuals());
-            ui.set_width(theme::size::DIALOG);
-            ui.label(chrome::dialog_title(ui, fl!("clone-title")));
-            ui.add_space(theme::space::M);
-            ui.add(Label::new(chrome::caption(ui, fl!("clone-url"))).selectable(false));
-            let _ = chrome::input(ui, &mut dialog.url, "");
-            if !dialog.name_edited {
-                dialog.name = url_name(&dialog.url);
-            }
-            ui.add_space(theme::space::M);
-            ui.add(Label::new(chrome::caption(ui, fl!("clone-parent"))).selectable(false));
-            ui.horizontal(|ui| {
-                let choose = chrome::button(
-                    ui,
-                    chrome::Kind::Secondary,
-                    icons::FOLDER_OPEN,
-                    fl!("choose-folder"),
-                );
-                if choose.clicked() {
-                    pick = true;
-                }
-                if let Some(parent) = &dialog.parent {
-                    let path = parent.display().to_string();
-                    ui.add(
-                        Label::new(chrome::caption(ui, &path))
-                            .truncate()
-                            .selectable(false),
-                    )
-                    .on_hover_text(path);
-                }
-            });
-            ui.add_space(theme::space::M);
-            ui.add(Label::new(chrome::caption(ui, fl!("clone-name"))).selectable(false));
-            if chrome::input(ui, &mut dialog.name, "").changed() {
-                dialog.name_edited = true;
-            }
-            let name = dialog.name.trim().to_owned();
-            let target = dialog.parent.as_ref().map(|parent| parent.join(&name));
-            let problem = if dialog.url.trim().is_empty() {
-                Some(fl!("clone-url-required"))
-            } else if !name.is_empty()
-                && target
-                    .as_ref()
-                    .is_some_and(|target| exists_non_empty(target))
-            {
-                Some(fl!("clone-target-exists"))
-            } else {
-                None
-            };
-            if let Some(problem) = &problem {
-                ui.add_space(theme::space::S);
-                ui.add(
-                    Label::new(RichText::new(problem).small().color(p.danger)).selectable(false),
-                );
-            }
-            let ready = problem.is_none() && target.is_some() && !name.is_empty();
-            chrome::dialog_actions(ui, |ui| {
-                let clone = ui
-                    .add_enabled_ui(ready, |ui| {
-                        chrome::button(ui, chrome::Kind::Primary, icons::CLOUD, fl!("clone"))
-                    })
-                    .inner;
-                if clone.clicked() {
-                    chosen = target.map(|dir| (dialog.url.trim().to_owned(), dir));
-                }
-                close |= cancel(ui);
-            });
-        });
-        if chosen.is_some() || close || response.should_close() {
-            self.clone = None;
-        }
-        if pick {
-            return Some(Action::PickParent);
-        }
-        chosen.map(|(url, dir)| Action::CloneStart { url, dir })
-    }
-
-    fn exit_dialog(&mut self, ctx: &egui::Context) {
-        let Some(dialog) = self.exit.as_ref() else {
+    fn refresh_repository(&mut self) {
+        let Some(wake) = self.wake.clone() else {
             return;
         };
-        let error = dialog.error.clone();
-        let dirty = self.dirty_files();
-        let mut choice = None;
-        let response = Modal::new(Id::unique("exit-dialog")).show(ctx, |ui| {
-            ui.set_width(theme::size::DIALOG);
-            ui.label(chrome::dialog_title(ui, fl!("unsaved-changes-title")));
-            ui.add_space(theme::space::M);
-            ui.add(Label::new(fl!("unsaved-changes", count = dirty)).wrap());
-            if let Some(error) = &error {
-                let color = theme::palette(ui.visuals()).danger;
-                ui.add_space(theme::space::M);
-                ui.add(Label::new(RichText::new(&error.message).color(color)).wrap());
+        if let Some(tab) = self.tab_mut() {
+            if tab.unavailable() {
+                tab.retry_open(wake);
+            } else {
+                tab.refresh();
             }
-            chrome::dialog_actions(ui, |ui| {
-                let save = chrome::button(
-                    ui,
-                    chrome::Kind::Primary,
-                    icons::FILE_CHECK,
-                    fl!("save-all-exit"),
-                );
-                if save.clicked() {
-                    choice = Some(ExitChoice::Save);
-                }
-                let discard = chrome::button(
-                    ui,
-                    chrome::Kind::Danger,
-                    icons::TRASH_2,
-                    fl!("discard-all-exit"),
-                );
-                if discard.clicked() {
-                    choice = Some(ExitChoice::Discard);
-                }
-                if cancel(ui) {
-                    choice = Some(ExitChoice::Cancel);
-                }
-            });
-        });
-        if choice.is_none() && response.should_close() {
-            choice = Some(ExitChoice::Cancel);
-        }
-        match choice {
-            Some(ExitChoice::Save) => match self.save_all_dirty() {
-                None => self.close_window(ctx),
-                Some(error) => self.exit = Some(ExitDialog { error: Some(error) }),
-            },
-            Some(ExitChoice::Discard) => {
-                self.discard_all_dirty();
-                self.close_window(ctx);
-            }
-            Some(ExitChoice::Cancel) => self.exit = None,
-            None => {}
         }
     }
 
-    fn close_window(&mut self, ctx: &egui::Context) {
-        self.exit = None;
-        self.closing = true;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-    }
-}
-
-fn url_name(url: &str) -> String {
-    let url = url.trim().trim_end_matches('/');
-    let name = url.rsplit(['/', ':']).next().unwrap_or_default();
-    name.strip_suffix(".git").unwrap_or(name).to_owned()
-}
-
-fn exists_non_empty(path: &Path) -> bool {
-    path.exists() && !std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none())
-}
-
-fn job_page(ui: &mut egui::Ui, page: &mut JobPage) -> Option<Action> {
-    let mut action = None;
-    let p = theme::palette(ui.visuals());
-    ui.vertical_centered(|ui| {
-        ui.add_space(ui.available_height() * 0.3);
-        if let Some(error) = &page.error {
-            ui.label(chrome::heading(ui, &page.title));
-            ui.add_space(theme::space::L);
-            ui.add(Label::new(RichText::new(&error.message).color(p.danger)).wrap());
-            ui.add_space(theme::space::L);
-            if chrome::text_button(ui, chrome::Kind::Secondary, fl!("dismiss")).clicked() {
-                action = Some(Action::DismissJob);
+    fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
+        self.now = now;
+        let mut changed = self.poll_job();
+        for tab in self.tabs.iter_mut().filter_map(Page::repo_mut) {
+            let (ready, wait) = tab.poll(now);
+            changed |= ready;
+            if let Some(wait) = wait {
+                tx.wake_after(wait);
             }
-            return;
         }
-        if page.job.is_some() {
-            chrome::spinner(ui);
-            ui.add_space(theme::space::M);
+        if changed {
+            menus::close_stale_context(self);
         }
-        ui.label(chrome::heading(ui, &page.title));
-        ui.add_space(theme::space::S);
-        ui.add(
-            Label::new(RichText::new(&page.hint).small().color(p.text_muted))
-                .truncate()
-                .selectable(false),
-        )
-        .on_hover_text(page.hint.as_str());
-    });
-    action
-}
-
-fn missing_repo(ui: &mut egui::Ui, tab: &RepoTab) -> Option<Action> {
-    let mut action = None;
-    let p = theme::palette(ui.visuals());
-    ui.vertical_centered(|ui| {
-        ui.add_space(ui.available_height() * 0.3);
-        chrome::logo(ui);
-        ui.add_space(theme::space::XL);
-        if chrome::button_sized(
-            ui,
-            chrome::Kind::Primary,
-            icons::FOLDER_GIT_2,
-            fl!("init-here"),
-            theme::size::PAGE_ACTION,
-        )
-        .clicked()
+        let title = match self.tabs.get(self.settings.active) {
+            Some(Page::Repo(tab)) => format!("{} - brezza", tab.path.display()),
+            Some(Page::Job(job)) => format!("{} - brezza", job.title),
+            _ => "brezza".to_owned(),
+        };
+        if self.title != title {
+            tx.set_title(title.clone());
+            self.title = title;
+        }
+        let repository_tab = (self.settings.active, self.tabs.len());
+        if self.revealed_repository_tab != Some(repository_tab) {
+            self.revealed_repository_tab = Some(repository_tab);
+            tx.scroll_into_view_in(REPOSITORY_TABS, format!("tab-{}", repository_tab.0));
+        }
+        let Some(tab) = self
+            .tabs
+            .get_mut(self.settings.active)
+            .and_then(Page::repo_mut)
+        else {
+            self.shown_history = None;
+            return changed;
+        };
+        let visible_file = tab
+            .active_file
+            .as_deref()
+            .map(|path| (path, tab.open_files.len()));
+        if visible_file
+            != self
+                .revealed_file_tab
+                .as_ref()
+                .map(|(path, count)| (path.as_str(), *count))
         {
-            action = Some(Action::InitHere);
+            if let Some((path, _)) = visible_file {
+                tx.scroll_into_view_in(FILE_TABS, format!("tab:{path}"));
+            }
+            self.revealed_file_tab = visible_file.map(|(path, count)| (path.to_owned(), count));
         }
-        ui.add_space(theme::space::XL);
-        ui.label(chrome::heading(ui, fl!("not-a-repository")));
-        ui.add_space(theme::space::S);
-        let path = tab.path.display().to_string();
-        ui.add(
-            Label::new(RichText::new(&path).small().color(p.text_muted))
-                .truncate()
-                .selectable(false),
-        )
-        .on_hover_text(path);
-    });
-    action
-}
-
-fn cancel(ui: &mut egui::Ui) -> bool {
-    chrome::button(ui, chrome::Kind::Secondary, icons::X, fl!("cancel")).clicked()
-}
-
-fn recover(tab: &mut RepoTab, recovery: &Recovery) {
-    match recovery {
-        Recovery::ForcePush { set_upstream } => {
-            tab.dialog = Some(Dialog::Confirm {
-                text: fl!("confirm-force-push"),
-                icon: icons::ARROW_UP_FROM_LINE,
-                button: fl!("force-push"),
-                danger: true,
-                command: Command::Push {
-                    force: true,
-                    set_upstream: set_upstream.clone(),
-                },
-            });
+        if self
+            .file_action_menu
+            .as_ref()
+            .is_some_and(|menu| !menu.visible(tab))
+        {
+            self.file_action_menu = None;
+            changed = true;
         }
-        Recovery::ForceDeleteBranch(name) => {
-            tab.dialog = Some(Dialog::Confirm {
-                text: fl!("confirm-force-delete", name = name.as_str()),
-                icon: icons::TRASH_2,
-                button: fl!("force-delete-branch"),
-                danger: true,
-                command: Command::DeleteBranch {
-                    name: name.clone(),
-                    force: true,
-                },
-            });
+        if tab.message != self.commit_message.text {
+            self.commit_message = TextEdit::new(&tab.message);
         }
-        Recovery::PullMerge => tab.run(Command::Pull(PullMode::Merge)),
-        Recovery::PullRebase => tab.run(Command::Pull(PullMode::Rebase)),
+        if tab.filter != self.search.text {
+            self.search = TextEdit::new(&tab.filter);
+        }
+        self.files.refresh(tab, &mut self.settings);
+        if tab.active_file.is_none() {
+            tab.request_summary_hunks();
+        }
+        tab.visible_commits();
+        history::scroll_to(tab, &mut self.shown_history, tx);
+        let active = active_file(tab);
+        let pending = active.and_then(|file| {
+            let diff = file.diff.as_ref()?;
+            (matches!(diff.body, crate::model::DiffBody::Pending)
+                && tab.cached_hunks(diff.version).is_none())
+            .then(|| (file.source, diff.clone()))
+        });
+        if let Some((source, diff)) = pending {
+            tab.hunks(source, &diff);
+        }
+        let edit_changed = edit::sync(&mut self.editor, tab);
+        let active = active_file(tab);
+        let file = active
+            .filter(|_| self.editor.is_none())
+            .and_then(|file| file.diff.as_ref());
+        let display_changed = diff::ReadOnly::sync(
+            &mut self.read_diff,
+            file.and_then(|file| tab.file_hunks(file)),
+        );
+        if display_changed || edit_changed {
+            self.diff_viewport.reset_code_width();
+        }
+        let jumped = diff::reveal_first_change(self, tx);
+        changed || edit_changed || display_changed || jumped
     }
-}
 
-fn dialog(ctx: &egui::Context, tab: &mut RepoTab) {
-    let Some(dialog) = &mut tab.dialog else {
-        return;
-    };
-    let mut run = None;
-    let mut choice = None;
-    let mut reload = None;
-    let mut close = false;
-    let unsaved = matches!(dialog, Dialog::Unsaved { .. });
-    let response = Modal::new(Id::unique("dialog")).show(ctx, |ui| {
-        ui.set_width(theme::size::DIALOG);
-        match dialog {
-            Dialog::Name {
-                title,
-                value,
-                action,
-            } => {
-                ui.label(chrome::dialog_title(ui, title.as_str()));
-                ui.add_space(theme::space::M);
-                chrome::input(ui, value, "").request_focus();
-                let name = value.trim().to_owned();
-                let (icon, button) = match action {
-                    NameAction::CreateBranch(_) | NameAction::CreateTag(_) => {
-                        (icons::PLUS, fl!("create"))
-                    }
-                    NameAction::RenameBranch(_) => (icons::GIT_BRANCH, fl!("rename")),
-                };
-                chrome::dialog_actions(ui, |ui| {
-                    let submit = ui
-                        .add_enabled_ui(!name.is_empty(), |ui| {
-                            chrome::button(ui, chrome::Kind::Primary, icon, button)
-                        })
-                        .inner;
-                    close |= cancel(ui);
-                    let enter = !name.is_empty() && ui.input(|i| i.key_pressed(Key::Enter));
-                    if submit.clicked() || enter {
-                        run = Some(match action {
-                            NameAction::CreateBranch(at) => Command::CreateBranch { name, at: *at },
-                            NameAction::CreateTag(at) => Command::CreateTag { name, at: *at },
-                            NameAction::RenameBranch(from) => Command::RenameBranch {
-                                from: from.clone(),
-                                to: name,
-                            },
-                        });
-                    }
-                });
-            }
-            Dialog::Remote { remotes, target } => {
-                ui.label(chrome::dialog_title(ui, fl!("choose-remote")));
-                ui.add_space(theme::space::M);
-                ui.spacing_mut().item_spacing.y = 0.0;
-                for remote in remotes.iter() {
-                    let row = chrome::list_row(ui, false, |ui| {
-                        chrome::object_label(ui, icons::CLOUD, None, remote, None);
-                    });
-                    if row.clicked() {
-                        run = Some(match target {
-                            PushTarget::Branch => Command::Push {
-                                force: false,
-                                set_upstream: Some(remote.clone()),
-                            },
-                            PushTarget::Tag(tag) => Command::PushTag {
-                                remote: Some(remote.clone()),
-                                tag: tag.clone(),
-                            },
-                        });
-                    }
-                }
-                chrome::dialog_actions(ui, |ui| close |= cancel(ui));
-            }
-            Dialog::Autostash { command, autostash } => {
-                ui.label(chrome::dialog_title(ui, fl!("autostash-hint")));
-                ui.add_space(theme::space::M);
-                chrome::checkbox(ui, autostash, fl!("autostash"));
-                chrome::dialog_actions(ui, |ui| {
-                    let continue_button = chrome::button(
-                        ui,
-                        chrome::Kind::Primary,
-                        icons::GIT_BRANCH,
-                        fl!("continue"),
-                    );
-                    if continue_button.clicked() {
-                        run = Some(command.clone().with_autostash(*autostash));
-                    }
-                    close |= cancel(ui);
-                });
-            }
-            Dialog::Reset { id, summary, mode } => {
-                ui.label(chrome::dialog_title(ui, fl!("reset-to-here")));
-                ui.add_space(theme::space::M);
-                ui.horizontal(|ui| {
-                    let hash = RichText::new(id.to_hex_with_len(10).to_string()).monospace();
-                    ui.add(Label::new(hash).selectable(false));
-                    ui.add(Label::new(summary.as_str()).truncate().selectable(false));
-                });
-                ui.add_space(theme::space::M);
-                let labels = [fl!("reset-soft"), fl!("reset-mixed"), fl!("reset-hard")];
-                let options: Vec<(&str, Option<String>)> =
-                    labels.iter().map(|label| (label.as_str(), None)).collect();
-                let selected = match mode {
-                    ResetMode::Soft => 0,
-                    ResetMode::Mixed => 1,
-                    ResetMode::Hard => 2,
-                };
-                if let Some(i) = chrome::segmented(ui, &options, selected, true) {
-                    *mode = [ResetMode::Soft, ResetMode::Mixed, ResetMode::Hard][i];
-                }
-                ui.add_space(theme::space::M);
-                let (hint, danger) = match mode {
-                    ResetMode::Soft => (fl!("reset-soft-hint"), false),
-                    ResetMode::Mixed => (fl!("reset-mixed-hint"), false),
-                    ResetMode::Hard => (fl!("reset-hard-hint"), true),
-                };
-                let muted = theme::palette(ui.visuals()).text_muted;
-                ui.add(Label::new(RichText::new(hint).color(muted)).wrap());
-                let dirty = tab.working.as_ref().is_some_and(|w| !w.is_clean());
-                if danger && dirty {
-                    let color = theme::palette(ui.visuals()).danger;
-                    let warning = fl!("reset-hard-warning");
-                    ui.add_space(theme::space::M);
-                    ui.add(Label::new(RichText::new(warning).color(color)).wrap());
-                }
-                chrome::dialog_actions(ui, |ui| {
-                    let kind = if danger {
-                        chrome::Kind::Danger
-                    } else {
-                        chrome::Kind::Primary
-                    };
-                    if chrome::button(ui, kind, icons::UNDO_2, fl!("reset")).clicked() {
-                        run = Some(Command::Reset {
-                            to: *id,
-                            mode: *mode,
-                        });
-                    }
-                    close |= cancel(ui);
-                });
-            }
-            Dialog::Confirm {
-                text,
-                icon,
-                button,
-                danger,
-                command,
-            } => {
-                let p = theme::palette(ui.visuals());
-                let color = if *danger { p.danger } else { p.accent_text };
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = theme::space::S;
-                    ui.add(Label::new(RichText::new(*icon).color(color)).selectable(false));
-                    ui.add(Label::new(chrome::dialog_title(ui, button.as_str())).selectable(false));
-                });
-                ui.add_space(theme::space::S);
-                ui.add(Label::new(text.as_str()).wrap());
-                chrome::dialog_actions(ui, |ui| {
-                    let kind = if *danger {
-                        chrome::Kind::Danger
-                    } else {
-                        chrome::Kind::Primary
-                    };
-                    if chrome::button(ui, kind, icon, button.as_str()).clicked() {
-                        run = Some(command.clone());
-                    }
-                    close |= cancel(ui);
-                });
-            }
-            Dialog::Stash {
-                message,
-                include_untracked,
-            } => {
-                ui.label(chrome::dialog_title(ui, fl!("stash-push")));
-                ui.add_space(theme::space::M);
-                chrome::input(ui, message, fl!("stash-message")).request_focus();
-                ui.add_space(theme::space::M);
-                chrome::checkbox(ui, include_untracked, fl!("stash-untracked"));
-                let text = message.trim().to_owned();
-                chrome::dialog_actions(ui, |ui| {
-                    if chrome::button(ui, chrome::Kind::Primary, icons::ARCHIVE, fl!("stash-push"))
-                        .clicked()
-                    {
-                        run = Some(Command::StashPush {
-                            message: (!text.is_empty()).then_some(text),
-                            include_untracked: *include_untracked,
-                        });
-                    }
-                    close |= cancel(ui);
-                });
-            }
-            Dialog::Unsaved { paths } => {
-                ui.label(chrome::dialog_title(ui, fl!("unsaved-changes-title")));
-                ui.add_space(theme::space::M);
-                ui.label(fl!("unsaved-changes", count = paths.len()));
-                chrome::dialog_actions(ui, |ui| {
-                    if chrome::button(ui, chrome::Kind::Primary, icons::FILE_CHECK, fl!("save"))
-                        .clicked()
-                    {
-                        choice = Some(UnsavedChoice::Save);
-                    }
-                    if chrome::button(ui, chrome::Kind::Danger, icons::TRASH_2, fl!("discard"))
-                        .clicked()
-                    {
-                        choice = Some(UnsavedChoice::Discard);
-                    }
-                    close |= cancel(ui);
-                });
-            }
-            Dialog::Reload { path } => {
-                ui.label(chrome::dialog_title(ui, fl!("file-changed-on-disk")));
-                ui.add_space(theme::space::M);
-                ui.add(Label::new(fl!("confirm-reload")).wrap());
-                chrome::dialog_actions(ui, |ui| {
-                    if chrome::button(ui, chrome::Kind::Danger, icons::REFRESH_CW, fl!("reload"))
-                        .clicked()
-                    {
-                        reload = Some(path.clone());
-                    }
-                    close |= cancel(ui);
-                });
-            }
-        }
-    });
-    if let Some(choice) = choice {
-        tab.dialog = None;
-        tab.resolve_unsaved(choice);
-        return;
-    }
-    if let Some(path) = reload {
-        tab.dialog = None;
-        if let Err(error) = tab.reload_file(&path) {
+    fn save(&mut self) {
+        if let Some(tab) = self.tab_mut()
+            && let Some(path) = tab.active_file.clone()
+            && active_file(tab)
+                .is_some_and(|file| file.edit.as_ref().is_some_and(|edit| edit.dirty))
+            && let Err(error) = tab.save_file(&path, false)
+        {
             tab.error = Some(error);
         }
-        return;
     }
-    if close || response.should_close() {
-        tab.dialog = None;
-        if unsaved {
-            tab.resolve_unsaved(UnsavedChoice::Cancel);
-        }
-    }
-    if let Some(command) = run {
-        tab.run(command);
-    }
-}
 
-impl eframe::App for App {
-    fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        self.settings.repos = self
+    fn shortcuts_blocked(&self) -> bool {
+        self.closing
+            || self.tool_dialog.is_some()
+            || self.menu.is_some()
+            || self.file_action_menu.is_some()
+            || self.tab().is_some_and(|tab| tab.dialog.is_some())
+    }
+
+    fn key_capture(&mut self, key: &KeyEvent, _: &mut Tx) -> bool {
+        if !key.mods.primary() {
+            return false;
+        }
+        match key.key {
+            Key::Command('+' | '=') if !key.mods.alt => self.settings.step_zoom(1.0),
+            Key::Command('-') if !key.mods.alt => self.settings.step_zoom(-1.0),
+            Key::Command('0') if !key.mods.alt => self.settings.zoom = Some(1.0),
+            Key::Enter => return !self.shortcuts_blocked() && self.commit(),
+            _ => return false,
+        }
+        true
+    }
+
+    fn key(&mut self, key: &KeyEvent, tx: &mut Tx) -> bool {
+        if self.shortcuts_blocked() {
+            return false;
+        }
+        if key.is_command('s') {
+            self.save();
+        } else if key.is_command('p') {
+            self.show_palette();
+        } else if key.is_command('o') {
+            self.pick_repository(tx);
+        } else if key.is_command('t') {
+            self.new_tab();
+        } else if key.is_command('w') {
+            if let Some(tab) = self.tab_mut()
+                && let Some(path) = tab.active_file.clone()
+            {
+                tab.close_file(&path);
+            } else {
+                self.close_tab(self.settings.active);
+            }
+        } else if key.is_command('f') {
+            let Some(tab) = self.tab_mut().filter(|tab| !tab.not_repo) else {
+                return false;
+            };
+            tab.view = ListView::Commits;
+            tx.focus_when_shown("commit-search", true);
+        } else if key.key == Key::Function(7) && !key.mods.primary() && !key.mods.alt {
+            return diff::change(self, tx, !key.mods.shift);
+        } else if key.key == Key::Function(5) {
+            self.refresh_repository();
+        } else {
+            return false;
+        }
+        true
+    }
+
+    fn save_settings(&mut self, _: &mut Tx) {
+        let mut settings = self.settings.clone();
+        settings.repo_folds.extend(
+            self.tabs
+                .iter()
+                .filter_map(Page::repo)
+                .filter(|tab| !tab.folds.is_empty())
+                .map(|tab| (tab.path.clone(), tab.folds.clone())),
+        );
+        settings.history_scroll.extend(
+            self.tabs
+                .iter()
+                .filter_map(Page::repo)
+                .map(|tab| (tab.path.clone(), tab.history_scroll.get())),
+        );
+        settings.repos = self
             .tabs
             .iter()
             .filter_map(Page::repo)
-            .map(|t| t.path.clone())
+            .map(|tab| tab.path.clone())
             .collect();
-        eframe::set_value(storage, eframe::APP_KEY, &self.settings);
+        settings.active = self
+            .tabs
+            .iter()
+            .take(settings.active + 1)
+            .filter_map(Page::repo)
+            .count()
+            .saturating_sub(1);
+        if let Some(path) = &self.settings_path
+            && let Err(error) = storage::save(path, &settings)
+        {
+            eprintln!("{error}");
+        }
     }
 
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.intercept_close(ctx);
+    fn close_requested(&mut self, tx: &mut Tx) -> CloseResponse {
+        if self.dirty_count() > 0 {
+            if !self.closing
+                && !tx.window_visible()
+                && let Some(handle) = &self.app_handle
+            {
+                handle.open();
+            }
+            self.closing = true;
+            CloseResponse::Defer
+        } else {
+            CloseResponse::Close
+        }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        self.poll_jobs(&ctx);
-        for tab in self.tabs.iter_mut().filter_map(Page::repo_mut) {
-            tab.poll(&ctx);
+    fn dirty_count(&self) -> usize {
+        self.tabs
+            .iter()
+            .filter_map(Page::repo)
+            .map(RepoTab::dirty_count)
+            .sum()
+    }
+
+    fn close_tab(&mut self, index: usize) {
+        if self.tabs.len() == 1 && matches!(self.tabs.first(), Some(Page::Welcome)) {
+            return;
         }
-        self.settings.active = self.settings.active.min(self.tabs.len().saturating_sub(1));
-        self.intercept_close(&ctx);
-
-        let mut actions = Vec::new();
-        ctx.input_mut(|i| {
-            if i.consume_shortcut(&PALETTE) {
-                actions.push(Action::Palette);
-            }
-            if i.consume_shortcut(&OPEN) {
-                actions.push(Action::Open);
-            }
-            if i.consume_shortcut(&REFRESH) {
-                actions.push(Action::Refresh);
-            }
-        });
-
-        let dark = ctx.theme() == egui::Theme::Dark;
-        if self.icon_dark != Some(dark) {
-            self.icon_dark = Some(dark);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(window_icon::mark(dark))));
+        if index >= self.tabs.len() {
+            return;
         }
-
-        let title = match self.tabs.get(self.settings.active) {
-            Some(Page::Repo(tab)) => format!("{} - brezza", tab.path.display()),
-            Some(Page::Job(page)) => format!("{} - brezza", page.title),
-            Some(Page::Welcome) | None => "brezza".to_owned(),
-        };
-        if title != self.title {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
-            self.title = title;
+        if let Some(tab) = self.tabs.get_mut(index).and_then(Page::repo_mut)
+            && tab.has_dirty()
+            && let Err(error) = tab.save_dirty()
+        {
+            tab.error = Some(error);
+            self.activate(index);
+            return;
         }
-
-        Panel::top("top-bar")
-            .frame(chrome::top_bar(ui))
-            .show_separator_line(false)
-            .show(ui, |ui| {
-                chrome::bar_row(ui, theme::size::TOP_BAR, |ui| {
-                    actions.extend(self.top_bar(ui));
-                })
-            });
-
-        let sidebar_open = self.settings.sidebar;
+        if let Page::Repo(tab) = self.tabs.remove(index) {
+            self.settings
+                .history_scroll
+                .insert(tab.path.clone(), tab.history_scroll.get());
+            if !tab.folds.is_empty() {
+                self.settings.repo_folds.insert(tab.path, tab.folds);
+            }
+        }
+        if self.tabs.is_empty() {
+            self.new_tab();
+            return;
+        }
         let active = self.settings.active;
-        match self.tabs.get_mut(active) {
-            Some(Page::Repo(tab)) if tab.not_repo => {
-                CentralPanel::default()
-                    .frame(chrome::workspace(ui, false))
-                    .show(ui, |ui| {
-                        chrome::card(ui, |ui| {
-                            actions.extend(missing_repo(ui, tab));
-                        });
-                    });
-            }
-            Some(Page::Repo(tab)) => {
-                if let Some(error) = tab.error.clone() {
-                    let actions: Vec<String> = error
-                        .recovery
-                        .iter()
-                        .map(|recovery| match recovery {
-                            Recovery::ForcePush { .. } => fl!("force-push"),
-                            Recovery::ForceDeleteBranch(_) => fl!("force-delete-branch"),
-                            Recovery::PullMerge => fl!("pull-merge"),
-                            Recovery::PullRebase => fl!("pull-rebase"),
-                        })
-                        .collect();
-                    Panel::bottom("error")
-                        .frame(chrome::top_bar(ui))
-                        .show_separator_line(false)
-                        .show(ui, |ui| {
-                            match chrome::notice(ui, &error.message, &actions, fl!("dismiss")) {
-                                Some(chrome::NoticeAction::Dismissed) => tab.error = None,
-                                Some(chrome::NoticeAction::Action(i)) => {
-                                    recover(tab, &error.recovery[i]);
-                                }
-                                None => {}
-                            }
-                        });
-                }
-                if sidebar_open {
-                    Panel::left("sidebar")
-                        .resizable(true)
-                        .default_size(theme::size::SIDEBAR)
-                        .size_range(theme::size::SIDEBAR_MIN..=theme::size::SIDEBAR_MAX)
-                        .frame(chrome::canvas(ui))
-                        .show_separator_line(false)
-                        .show(ui, |ui| sidebar::show(ui, tab));
-                }
-                CentralPanel::default()
-                    .frame(chrome::workspace(ui, sidebar_open))
-                    .show(ui, |ui| {
-                        let max = ui.available_width() * 0.7;
-                        Panel::left("commit-list")
-                            .resizable(true)
-                            .default_size(theme::size::LIST)
-                            .size_range(theme::size::LIST_MIN..=max)
-                            .frame(chrome::plain())
-                            .show_separator_line(false)
-                            .show(ui, |ui| {
-                                chrome::card(ui, |ui| {
-                                    commits::show(ui, tab);
-                                });
-                            });
-                        CentralPanel::default()
-                            .frame(chrome::gutter())
-                            .show(ui, |ui| {
-                                chrome::card(ui, |ui| {
-                                    detail::show(ui, tab);
-                                });
-                            });
-                    });
-                dialog(&ctx, tab);
-            }
-            Some(Page::Job(page)) => {
-                CentralPanel::default()
-                    .frame(chrome::workspace(ui, false))
-                    .show(ui, |ui| {
-                        chrome::card(ui, |ui| {
-                            actions.extend(job_page(ui, page));
-                        });
-                    });
-            }
-            Some(Page::Welcome) | None => {
-                CentralPanel::default()
-                    .frame(chrome::workspace(ui, false))
-                    .show(ui, |ui| {
-                        chrome::card(ui, |ui| {
-                            actions.extend(self.welcome(ui));
-                        });
-                    });
-            }
+        if index == active {
+            self.activate(active.saturating_sub(1));
+        } else if index < active {
+            self.settings.active -= 1;
         }
+    }
 
-        actions.extend(self.palette(&ctx));
-        actions.extend(self.clone_dialog(&ctx));
-        for action in actions {
-            self.apply(&ctx, action);
+    fn finish_close(&mut self, tx: &mut Tx, save: bool) {
+        if !self.closing {
+            return;
         }
-        if self.exit.is_some() {
-            self.exit_dialog(&ctx);
+        if save
+            && let Err(error) = self
+                .tabs
+                .iter_mut()
+                .filter_map(Page::repo_mut)
+                .try_for_each(RepoTab::save_dirty)
+        {
+            self.exit_error = Some(error.message);
+            return;
         }
+        self.cancel_close();
+        tx.close_window();
+    }
+
+    fn cancel_close(&mut self) {
+        self.closing = false;
+        self.exit_error = None;
+    }
+}
+
+fn active_file(tab: &RepoTab) -> Option<&OpenFile> {
+    let path = tab.active_file.as_deref()?;
+    tab.open_files.iter().find(|file| file.path == path)
+}
+
+#[derive(Clone, Copy)]
+struct SummaryLayout<'a> {
+    width: f32,
+    kit: &'a Kit,
+}
+
+fn file_group(
+    tab: &RepoTab,
+    title: String,
+    files: &[FileDiff],
+    source: FileSource,
+    actions: impl IntoIterator<Item = El>,
+    layout: SummaryLayout<'_>,
+    file_menu: impl Fn(&RepoTab, &FileDiff, &Kit) -> Option<El> + 'static,
+) -> El {
+    let kit = layout.kit;
+    let open = tab.summary_section_open(source, files.len());
+    let disclosure = row_action(
+        row()
+            .grow(1.0)
+            .w(0.0)
+            .min_w(size::TAB_MIN_CLOSE)
+            .min_h(size::CONTROL)
+            .items_center()
+            .gap(space::S)
+            .role("button")
+            .label(title.clone())
+            .expanded(open)
+            .focusable(true)
+            .cursor(rune::Cursor::Pointer)
+            .key(format!("summary-group:{source:?}"))
+            .child(disclosure_icon(open, kit))
+            .child(
+                text(title)
+                    .font(kit.ty.ui)
+                    .color(kit.c.text_muted)
+                    .min_w(0.0)
+                    .truncate(),
+            )
+            .child(
+                text(files.len().to_string())
+                    .font(kit.ty.mono)
+                    .color(kit.c.text_faint),
+            ),
+        move |state| {
+            if let Some(tab) = state.tab_mut() {
+                tab.set_summary_section_open(source, !open);
+            }
+        },
+    );
+    let mut group = col().w_full().gap(space::M).child(
+        row()
+            .w_full()
+            .flex_wrap()
+            .justify_end()
+            .px(space::S)
+            .items_center()
+            .gaps(space::XS, space::M)
+            .child(kit.focus_ring(disclosure, size::DIVIDER, 0.0))
+            .child(
+                row()
+                    .w_fit()
+                    .shrink()
+                    .min_w(0.0)
+                    .items_center()
+                    .justify_end()
+                    .flex_wrap()
+                    .gaps(space::XS, space::M)
+                    .children(actions),
+            ),
+    );
+    if open {
+        let total = tab.summary_groups().map(|(_, files)| files.len()).sum();
+        if files.len() > LAZY_LIMIT {
+            return group.child(files::virtual_summary_cards(
+                tab,
+                files.len(),
+                source,
+                total,
+                layout,
+                file_menu,
+            ));
+        }
+        for file in files {
+            group = group.child(files::detail_section(
+                tab,
+                file,
+                source,
+                total,
+                layout,
+                file_menu(tab, file, kit),
+            ));
+        }
+    }
+    group
+}
+
+fn conflict_label(conflict: Conflict) -> String {
+    match conflict {
+        Conflict::BothModified => fl!("conflict-both-modified"),
+        Conflict::BothAdded => fl!("conflict-both-added"),
+        Conflict::AddedByUs => fl!("conflict-added-by-us"),
+        Conflict::AddedByThem => fl!("conflict-added-by-them"),
+        Conflict::DeletedByUs => fl!("conflict-deleted-by-us"),
+        Conflict::DeletedByThem => fl!("conflict-deleted-by-them"),
+        Conflict::BothDeleted => fl!("conflict-both-deleted"),
+    }
+}
+
+fn repository_tabs(state: &State, cx: &Cx<State>, kit: &Kit) -> El {
+    let close_kit = crate::design::tab_close_kit(kit);
+    let mut tabs = row().items_center().gap(space::XS).role("tablist");
+    for (index, page) in state.tabs.iter().enumerate() {
+        let selected = state.settings.active == index;
+        let (label, glyph, hint, key) = match page {
+            Page::Welcome => (
+                fl!("new-tab"),
+                &lucide::HOUSE,
+                None,
+                if selected {
+                    "welcome-tab".to_owned()
+                } else {
+                    format!("welcome-tab-{index}")
+                },
+            ),
+            Page::Repo(tab) => (
+                tab.name.clone(),
+                &lucide::FOLDER_GIT_2,
+                Some(tab.path.display().to_string()),
+                format!("view-repo-tab-{index}"),
+            ),
+            Page::Job(job) => (
+                job.title.clone(),
+                &lucide::FOLDER_GIT_2,
+                Some(job.hint.clone()),
+                format!("view-job-tab-{index}"),
+            ),
+        };
+        let close = (!(state.tabs.len() == 1 && matches!(page, Page::Welcome))).then(|| {
+            let shortcut = selected && page.repo().is_none_or(|tab| tab.active_file.is_none());
+            tab_close(&close_kit, fl!("close-tab"), shortcut, move |state| {
+                state.close_tab(index);
+            })
+            .key(format!("close-repo-tab-{index}"))
+        });
+        tabs = tabs.child(
+            Tab {
+                label,
+                selected,
+                glyph: Some(glyph),
+                hint,
+                close,
+            }
+            .build(key, move |state| state.activate(index), kit)
+            .key(format!("tab-{index}")),
+        );
+    }
+    let width = cx
+        .layout_size("repository-tab-strip")
+        .map(|[width, _]| (width - size::CONTROL - space::M - space::S).max(0.0));
+    let min_width = if state.tabs.len() == 1 && matches!(state.tabs[0], Page::Welcome) {
+        size::TAB_MIN
+    } else {
+        size::TAB_MIN_CLOSE
+    };
+    row()
+        .key("repository-tab-strip")
+        .items_center()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(space::M + space::S)
+        .child(
+            col()
+                .key(REPOSITORY_TABS)
+                .shrink()
+                .min_w(0.0)
+                .scroll_x()
+                .child(tab_content(tabs, state.tabs.len(), min_width, width)),
+        )
+        .child(
+            icon_button(&lucide::PLUS, fl!("new-tab"))
+                .shortcut("Ctrl+T")
+                .on_press(State::new_tab)
+                .build(kit)
+                .key("new-tab"),
+        )
+}
+
+fn view(state: &State, cx: &mut Cx<State>) -> El {
+    cx.zoom(state.settings.zoom());
+    cx.press_on_return();
+    let dark = match state.settings.theme {
+        Theme::System => cx.system_dark(),
+        Theme::Light => false,
+        Theme::Dark => true,
+    };
+    #[cfg(windows)]
+    state.window_icons.set_dark(dark);
+    let kit = crate::design::kit(dark);
+    cx.help_look(crate::design::help_look(&kit));
+    let mut overlays = Vec::new();
+    let top = tools::toolbar(state, repository_tabs(state, cx, &kit), &kit, &mut overlays);
+    let mut root = col().w_full().h_full().fill(kit.c.page).child(top);
+    let height = cx.window_size().1;
+    if let Some(tab) = state.tab() {
+        if tab.unavailable() {
+            root = root.child(page_surface(unavailable_repo(tab, height, &kit), &kit));
+        } else {
+            root = root.child(repository_workspace(state, tab, cx, &kit, &mut overlays));
+        }
+        if let Some(error) = &tab.error
+            && tab.open_error().is_none()
+        {
+            root = root.child(tools::error(error, &kit));
+        }
+        root = menus::render(root, state, &kit);
+        root = dialogs::render(root, state, tab, &kit);
+    } else if let Some(Page::Job(job)) = state.tabs.get(state.settings.active) {
+        let content = centered_page(height).child(tools::job_view(job, &kit));
+        root = root.child(page_surface(document(content, &kit), &kit));
+    } else {
+        root = root.child(page_surface(welcome(state, height, &kit), &kit));
+    }
+    root = tools::render(root.children(overlays), state, &kit);
+    if state.closing {
+        root = dialogs::exit(root, state, &kit);
+    }
+    root
+}
+
+fn page_surface(content: El, kit: &Kit) -> El {
+    col()
+        .grow(1.0)
+        .min_h(0.0)
+        .px(space::M)
+        .pb(space::M)
+        .child(pane(kit).child(content))
+}
+
+fn centered_page(height: f32) -> El {
+    col()
+        .w_full()
+        .items_center()
+        .gap(space::XL)
+        .pt((height - size::TOP_BAR) * 0.3)
+}
+
+fn unavailable_repo(tab: &RepoTab, height: f32, kit: &Kit) -> El {
+    let path = tab.path.display().to_string();
+    let error = tab.open_error();
+    let (title, label, glyph, action, key) = if error.is_some() {
+        (
+            fl!("repository-open-failed"),
+            fl!("retry-open-repository"),
+            &lucide::REFRESH_CW,
+            State::refresh_repository as fn(&mut State),
+            "retry-open-repository",
+        )
+    } else {
+        (
+            fl!("not-a-repository"),
+            fl!("init-here"),
+            &lucide::FOLDER_GIT_2,
+            State::init_here as fn(&mut State),
+            "init-here",
+        )
+    };
+    let details = col()
+        .w_full()
+        .items_center()
+        .gap(space::S)
+        .child(text(title).font(kit.ty.ui_medium).color(kit.c.text_base))
+        .child(
+            text(path.clone())
+                .font(kit.ty.small)
+                .color(kit.c.text_muted)
+                .truncate()
+                .help_when_truncated(path),
+        )
+        .children(error.map(|error| {
+            text(error.message.clone())
+                .key("repository-open-error")
+                .font(kit.ty.ui)
+                .color(kit.c.danger.fg)
+                .wrap_anywhere()
+                .selectable(true)
+        }));
+    let body = centered_page(height)
+        .max_w(size::PALETTE)
+        .child(brand(size::LOGO, kit))
+        .child(
+            Button::new(label)
+                .variant(rune_kit::ButtonVariant::Submit)
+                .icon(glyph)
+                .on_press(action)
+                .build(kit)
+                .w(size::PAGE_ACTION)
+                .key(key),
+        )
+        .child(details);
+    document(body, kit)
+}
+
+fn repository_workspace(
+    state: &State,
+    tab: &RepoTab,
+    cx: &Cx<State>,
+    kit: &Kit,
+    overlays: &mut Vec<El>,
+) -> El {
+    let inset = if state.settings.sidebar {
+        space::M + size::DIVIDER
+    } else {
+        2.0 * space::M
+    };
+    let whole = (cx.window_size().0 - inset).max(size::LIST_MIN);
+    let side = if state.settings.sidebar {
+        let max =
+            size::SIDEBAR_MAX.min((whole - size::LIST_MIN - size::MENU).max(size::SIDEBAR_MIN));
+        state.settings.sidebar_width.clamp(size::SIDEBAR_MIN, max)
+    } else {
+        0.0
+    };
+    let room = (whole - side - space::M).max(size::LIST_MIN);
+    let list_max = (room * size::LIST_MAX_FRACTION).max(size::LIST_MIN);
+    let list_width = state.settings.list_width.clamp(size::LIST_MIN, list_max);
+    let detail_width = room - list_width;
+    let mut content = pane(kit).child(file_tabs(tab, cx, kit));
+    if let Some(file) = active_file(tab) {
+        content = content.child(diff::toolbar(state, tab, file, detail_width, kit, overlays));
+    }
+    let details = if tab.active_file.is_some() {
+        diff::view(state, kit)
+    } else {
+        overview(
+            state,
+            tab,
+            SummaryLayout {
+                width: detail_width - 2.0 * PADDING,
+                kit,
+            },
+            overlays,
+        )
+    };
+    let list = pane(kit)
+        .child(history::header(state, tab, kit))
+        .child(match tab.view {
+            ListView::Commits => history::view(tab, list_width, kit),
+            ListView::Files => files::view(state, kit),
+        });
+    let detail_split = SplitPane::horizontal(list_width / room, list, content.child(details))
+        .key("list-split")
+        .divider_width(space::M)
+        .divider_color(kit.c.page)
+        .label(fl!("resize-list"))
+        .tab_stop(true)
+        .min_sizes(size::LIST_MIN, room - list_max)
+        .on_change(move |state: &mut State, ratio| state.settings.list_width = ratio * room)
+        .build(kit);
+    let workspace = col().grow(1.0).min_h(0.0).pb(space::M).pr(space::M);
+    if state.settings.sidebar {
+        workspace.child(
+            SplitPane::horizontal(side / whole, refs::view(tab, kit), detail_split)
+                .key("sidebar-split")
+                .divider_width(size::DIVIDER)
+                .divider_color(kit.c.page)
+                .label(fl!("resize-sidebar"))
+                .tab_stop(true)
+                .min_sizes(
+                    size::SIDEBAR_MIN,
+                    (whole - size::SIDEBAR_MAX).max(size::LIST_MIN + size::MENU),
+                )
+                .on_change(move |state: &mut State, ratio| {
+                    state.settings.sidebar_width = ratio * whole
+                })
+                .build(kit),
+        )
+    } else {
+        workspace.pl(space::M).child(detail_split)
+    }
+}
+
+fn brand(width: f32, kit: &Kit) -> El {
+    static LIGHT: OnceLock<Option<Pixels>> = OnceLock::new();
+    static DARK: OnceLock<Option<Pixels>> = OnceLock::new();
+    let (cache, svg) = if kit.dark {
+        (
+            &DARK,
+            include_bytes!("../assets/brezza-mark-white.svg").as_slice(),
+        )
+    } else {
+        (
+            &LIGHT,
+            include_bytes!("../assets/brezza-mark-black.svg").as_slice(),
+        )
+    };
+    let mark = el().size(width, width).a11y_hidden();
+    if let Some(pixels) = cache.get_or_init(|| {
+        rune::image::svg_rgba(svg, (2.0 * size::LOGO) as u32)
+            .ok()
+            .map(|(w, h, bytes)| Pixels::from_rgba(w, h, bytes))
+    }) {
+        mark.pixels(pixels)
+    } else {
+        mark
+    }
+}
+
+fn welcome(state: &State, height: f32, kit: &Kit) -> El {
+    let mut body = centered_page(height)
+        .max_w(size::PALETTE)
+        .child(brand(size::LOGO, kit))
+        .child(tools::welcome_actions(kit));
+    if !state.settings.recent.is_empty() {
+        let mut recent = col().w(size::DIALOG).child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(GAP)
+                .child(
+                    text(fl!("recent-repositories"))
+                        .font(kit.ty.ui_medium)
+                        .color(kit.c.text_muted)
+                        .grow(1.0),
+                )
+                .child(
+                    icon_button(&lucide::TRASH_2, fl!("clear-recent"))
+                        .on_press(|state: &mut State| state.settings.recent.clear())
+                        .build(kit)
+                        .key("clear-recent"),
+                ),
+        );
+        for (index, path) in state.settings.recent.iter().enumerate() {
+            let directory = path.clone();
+            let full = path.display().to_string();
+            let label = path
+                .file_name()
+                .map_or_else(|| full.clone(), |name| name.to_string_lossy().into_owned());
+            let gap = space::S + space::XS;
+            let available = size::DIALOG - 2.0 * (space::M + gap) - size::ICON;
+            let path_width = rune::text::measure(&full, &[], kit.ty.ui, None)
+                .0
+                .min(available * size::RECENT_PATH_FRACTION);
+            let item = row()
+                .w_full()
+                .px(space::M)
+                .gap(gap)
+                .min_h(size::CONTROL)
+                .items_center()
+                .radius(kit.radius.md)
+                .hover_fill(kit.c.hover)
+                .key(format!("recent-{index}"))
+                .role("button")
+                .label(full.clone())
+                .focusable(true)
+                .cursor(rune::Cursor::Pointer)
+                .child(
+                    rune::icon(&lucide::FOLDER_GIT_2, size::ICON)
+                        .color(kit.c.icon_faint)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(label)
+                        .font(kit.ty.ui)
+                        .color(kit.c.text_base)
+                        .max_w(available - path_width)
+                        .truncate()
+                        .help_when_truncated(full.clone()),
+                )
+                .child(
+                    text(full.clone())
+                        .font(kit.ty.ui)
+                        .color(kit.c.text_muted)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate()
+                        .help_when_truncated(full),
+                );
+            recent = recent.child(kit.focus_ring(
+                row_action(item, move |state: &mut State| state.open(directory.clone())),
+                size::DIVIDER,
+                0.0,
+            ));
+        }
+        body = body.child(recent);
+    }
+    document(body, kit)
+}
+
+fn document(content: El, kit: &Kit) -> El {
+    use rune_kit::ScrollBar;
+
+    document_scroll(content).scroll_bar(kit)
+}
+
+fn overview(state: &State, tab: &RepoTab, layout: SummaryLayout<'_>, overlays: &mut Vec<El>) -> El {
+    use rune_kit::ScrollBar;
+
+    let (content, ready) = match tab.selection {
+        Selection::Working => (
+            working::view(state, tab, layout, overlays),
+            tab.working.is_some(),
+        ),
+        Selection::Commit(_) => (history::details(tab, layout), tab.detail.is_some()),
+    };
+    if !ready || (tab.error.is_none() && tab.missing_summary_hunks().next().is_some()) {
+        return document(content, layout.kit);
+    }
+    let key = format!("overview-scroll:{}:{:?}", tab.path.display(), tab.selection);
+    let saved = tab.overview_scroll[&tab.selection].clone();
+    let y = saved.get();
+    document_scroll(content)
+        .key(key.clone())
+        .on_mount(move |_: &mut State, tx| {
+            if y > 0.0 {
+                tx.scroll_to_instant(key.clone(), 0.0, y);
+            }
+            tx.live_only();
+        })
+        .on_scroll_offset(move |at| {
+            saved.set(at.offset[1]);
+        })
+        .scroll_bar(layout.kit)
+}
+
+fn document_scroll(content: El) -> El {
+    col()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .px(PADDING)
+        .py(space::M)
+        .items_center()
+        .child(content)
+}
+
+fn file_tabs(tab: &RepoTab, cx: &Cx<State>, kit: &Kit) -> El {
+    let close_kit = crate::design::tab_close_kit(kit);
+    let summary = Tab::new(fl!("summary"), tab.active_file.is_none()).build(
+        "file-summary",
+        |state| {
+            if let Some(tab) = state.tab_mut() {
+                tab.active_file = None;
+            }
+        },
+        kit,
+    );
+    let mut tabs = row().items_center().gap(space::XS);
+    for file in &tab.open_files {
+        let path = file.path.clone();
+        let close_path = path.clone();
+        let selected = tab.active_file.as_deref() == Some(path.as_str());
+        let dirty = file.edit.as_ref().is_some_and(|edit| edit.dirty);
+        let label = PathBuf::from(&path)
+            .file_name()
+            .map_or_else(|| path.clone(), |name| name.to_string_lossy().into_owned());
+        let label = if dirty { format!("{label} •") } else { label };
+        let close = tab_close(&close_kit, fl!("close-tab"), selected, move |state| {
+            if let Some(tab) = state.tab_mut() {
+                tab.close_file(&close_path);
+            }
+        })
+        .key(format!("close-file-{}", file.path));
+        tabs = tabs.child(
+            Tab {
+                label,
+                selected,
+                glyph: Some(&lucide::FILE),
+                hint: Some(path.clone()),
+                close: Some(close),
+            }
+            .build(
+                format!("view-file:{}", file.path),
+                move |state| {
+                    if let Some(tab) = state.tab_mut() {
+                        tab.active_file = Some(path.clone());
+                    }
+                },
+                kit,
+            )
+            .key(format!("tab:{}", file.path)),
+        );
+    }
+    let mut bar = pane_header(kit).child(
+        row()
+            .role("tablist")
+            .grow(1.0)
+            .min_w(0.0)
+            .items_center()
+            .gap(space::M)
+            .child(summary)
+            .child(
+                col()
+                    .key(FILE_TABS)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .scroll_x()
+                    .child(tab_content(
+                        tabs,
+                        tab.open_files.len(),
+                        size::TAB_MIN_CLOSE,
+                        cx.layout_size(FILE_TABS).map(|[width, _]| width),
+                    )),
+            ),
+    );
+    if tab.active_file.is_none() && tab.summary_groups().next().is_some() {
+        for (open, glyph, label, key) in [
+            (
+                true,
+                &lucide::UNFOLD_VERTICAL,
+                fl!("expand-all"),
+                "expand-summary",
+            ),
+            (
+                false,
+                &lucide::FOLD_VERTICAL,
+                fl!("collapse-all"),
+                "collapse-summary",
+            ),
+        ] {
+            bar = bar.child(
+                icon_button(glyph, label)
+                    .on_press(move |state: &mut State| {
+                        if let Some(tab) = state.tab_mut() {
+                            tab.set_summary_folds(open);
+                        }
+                    })
+                    .build(kit)
+                    .key(key),
+            );
+        }
+    }
+    bar
+}
+
+pub fn run() {
+    let mut state = State::init();
+    #[cfg(not(windows))]
+    let scheme = color_scheme(state.settings.theme);
+    let window = state.settings.window;
+    let app = App::new(AppSpec {
+        setup: Some(State::setup),
+        poll: Some(State::poll),
+        on_key: Some(State::key),
+        families: (
+            "Segoe UI, Microsoft YaHei UI",
+            "Cascadia Mono, Consolas, Microsoft YaHei UI",
+        ),
+        ..AppSpec::new("brezza", WINDOW_SIZE, State::default, view)
+    });
+    #[cfg(windows)]
+    let handle = app.handle();
+    state.app_handle = Some(app.handle());
+    let app = app
+        .init(move || state)
+        .on_key_capture(State::key_capture)
+        .on_placement(|state, placement, _| {
+            state.settings.window = SavedWindow::observe(state.settings.window, placement);
+            false
+        })
+        .on_close_request(State::close_requested)
+        .on_close(State::save_settings);
+    #[cfg(not(windows))]
+    let app = app.color_scheme(scheme);
+    #[cfg(windows)]
+    let app = app
+        .on_window(move |window| {
+            crate::window_icon::set_taskbar_icon(window);
+            let window = window.clone();
+            handle.update(move |state, tx| {
+                state.window_icons.attach(window);
+                tx.set_color_scheme(color_scheme(state.settings.theme));
+            });
+        })
+        .on_frame_drawn(|rt| rt.state.window_icons.sync());
+    if let Some(window) = window {
+        window.restore(app).run();
+    } else {
+        app.run();
     }
 }

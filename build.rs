@@ -1,10 +1,6 @@
 use std::path::Path;
 
 const APP: &str = "assets/brezza-app.svg";
-const BITMAPS: [(&str, &str, u32); 2] = [
-    ("assets/brezza-mark-white.svg", "mark-white.rgba", 64),
-    ("assets/brezza-mark-black.svg", "mark-black.rgba", 64),
-];
 const SIZES: [u32; 6] = [16, 24, 32, 48, 64, 256];
 
 fn render(source: &str, size: u32) -> resvg::tiny_skia::Pixmap {
@@ -22,25 +18,15 @@ fn render(source: &str, size: u32) -> resvg::tiny_skia::Pixmap {
     pixmap
 }
 
-fn main() {
-    let out = std::env::var("OUT_DIR").expect("OUT_DIR");
-    let out = Path::new(&out);
-
-    for (source, name, size) in BITMAPS {
-        let rgba: Vec<u8> = render(source, size)
-            .pixels()
-            .iter()
-            .flat_map(|p| {
-                let c = p.demultiply();
-                [c.red(), c.green(), c.blue(), c.alpha()]
-            })
-            .collect();
-        std::fs::write(out.join(name), rgba).expect("write bitmap");
-    }
-
-    let pngs: Vec<(u32, Vec<u8>)> = SIZES
+fn write_ico(source: &str, path: &Path, sizes: &[u32]) {
+    let pngs: Vec<(u32, Vec<u8>)> = sizes
         .iter()
-        .map(|&size| (size, render(APP, size).encode_png().expect("encode icon")))
+        .map(|&size| {
+            (
+                size,
+                render(source, size).encode_png().expect("encode icon"),
+            )
+        })
         .collect();
     let mut ico = vec![0, 0, 1, 0];
     ico.extend((pngs.len() as u16).to_le_bytes());
@@ -57,12 +43,23 @@ fn main() {
     for (_, png) in &pngs {
         ico.extend(png);
     }
-    let ico_path = out.join("brezza.ico");
-    std::fs::write(&ico_path, ico).expect("write app icon");
+    std::fs::write(path, ico).expect("write icon");
+}
 
+fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let out = std::env::var("OUT_DIR").expect("OUT_DIR");
+        let out = Path::new(&out);
+        let app = out.join("brezza.ico");
+        let light = out.join("brezza-mark-black.ico");
+        let dark = out.join("brezza-mark-white.ico");
+        write_ico(APP, &app, &SIZES);
+        write_ico("assets/brezza-mark-black.svg", &light, &[64]);
+        write_ico("assets/brezza-mark-white.svg", &dark, &[64]);
         winresource::WindowsResource::new()
-            .set_icon(&ico_path.to_string_lossy())
+            .set_icon(&app.to_string_lossy())
+            .set_icon_with_id(&light.to_string_lossy(), "2")
+            .set_icon_with_id(&dark.to_string_lossy(), "3")
             .compile()
             .expect("embed app icon");
     }
