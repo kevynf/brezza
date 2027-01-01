@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use rune::{Color, Cursor, El, Icon, Key, col, icon, row, text};
+use rune::{Color, Cursor, El, Icon, Key, Tx, col, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Loader};
 
 use crate::design::{size, space};
@@ -162,7 +162,7 @@ impl Tab {
 
     pub fn build(
         self,
-        key: impl Into<String>,
+        key: impl rune::IntoMemoKey,
         activate: impl Fn(&mut State) + Clone + 'static,
         kit: &Kit,
     ) -> El {
@@ -248,14 +248,6 @@ pub(super) fn pane_header(kit: &Kit) -> El {
         .px(space::S)
         .gap(space::XS)
         .border_sides([0.0, 0.0, size::DIVIDER, 0.0], kit.c.border_weak)
-}
-
-pub(super) fn bar_separator(kit: &Kit) -> El {
-    col()
-        .w(size::DIVIDER)
-        .h(size::GLYPH)
-        .fill(kit.c.border_weak)
-        .a11y_hidden()
 }
 
 pub(super) fn row_action(row: El, action: impl Fn(&mut State) + Clone + 'static) -> El {
@@ -377,7 +369,7 @@ pub(super) fn nav_disclosure(
     element: El,
     label: &str,
     open: bool,
-    set_open: impl Fn(&mut State, bool) + Clone + 'static,
+    set_open: impl Fn(&mut State, bool, &mut Tx) + Clone + 'static,
     kit: &Kit,
 ) -> El {
     let press = set_open.clone();
@@ -390,8 +382,8 @@ pub(super) fn nav_disclosure(
             .focusable(true)
             .hover_fill(kit.c.hover)
             .cursor(Cursor::Pointer)
-            .on_press(move |state: &mut State| press(state, !open))
-            .on_key(move |state: &mut State, event, _| {
+            .on_press(move |state: &mut State, tx: &mut Tx| press(state, !open, tx))
+            .on_key(move |state: &mut State, event, tx| {
                 if event.mods != rune::Mods::default() {
                     return false;
                 }
@@ -401,7 +393,7 @@ pub(super) fn nav_disclosure(
                     Key::Right => true,
                     _ => return false,
                 };
-                set_open(state, target);
+                set_open(state, target, tx);
                 true
             }),
         size::DIVIDER,

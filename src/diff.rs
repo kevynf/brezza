@@ -9,6 +9,9 @@ use crate::highlight::highlight;
 use crate::model::{DiffBody, DiffLine, Hunk, LineKind, Oid, SyntaxSpans};
 
 pub const CONTEXT: u32 = 3;
+
+#[cfg(test)]
+mod tests;
 pub const FULL: u32 = u32::MAX;
 const MAX_BYTES: usize = 2 << 20;
 const MAX_SUMMARIES: usize = 4096;
@@ -128,8 +131,8 @@ fn diff_blobs(
     }
     let old_text = String::from_utf8_lossy(old);
     let new_text = String::from_utf8_lossy(new);
-    let (old_lines, old_eol) = split_lines(&old_text);
-    let (new_lines, new_eol) = split_lines(&new_text);
+    let old_lines: Vec<_> = old_text.split_inclusive('\n').collect();
+    let new_lines: Vec<_> = new_text.split_inclusive('\n').collect();
 
     let mut input = InternedInput::default();
     input.update_before(old_lines.iter().copied());
@@ -186,13 +189,6 @@ fn diff_blobs(
                 n += 1;
             }
         }
-        mark_eol(
-            &mut lines,
-            old_lines.len() as u32,
-            old_eol,
-            new_lines.len() as u32,
-            new_eol,
-        );
         emphasize(&mut lines);
         hunks.push(Hunk {
             old_start: if oe > os { os + 1 } else { os },
@@ -249,36 +245,15 @@ impl Spans {
     }
 }
 
-fn split_lines(text: &str) -> (Vec<&str>, bool) {
-    if text.is_empty() {
-        return (Vec::new(), true);
-    }
-    let eol = text.ends_with('\n');
-    let body = text.strip_suffix('\n').unwrap_or(text);
-    (body.split('\n').collect(), eol)
-}
-
 fn line(kind: LineKind, old: Option<u32>, new: Option<u32>, text: &str) -> DiffLine {
     DiffLine {
         kind,
         old_no: old.map(|n| n + 1),
         new_no: new.map(|n| n + 1),
-        text: text.to_owned(),
+        text: text.strip_suffix('\n').unwrap_or(text).to_owned(),
         emphasis: Vec::new(),
         syntax: Vec::new(),
-        no_eol: false,
-    }
-}
-
-fn mark_eol(lines: &mut [DiffLine], old_len: u32, old_eol: bool, new_len: u32, new_eol: bool) {
-    for l in lines {
-        let old_last = !old_eol && l.old_no == Some(old_len);
-        let new_last = !new_eol && l.new_no == Some(new_len);
-        l.no_eol = match l.kind {
-            LineKind::Removed => old_last,
-            LineKind::Added => new_last,
-            LineKind::Context => old_last || new_last,
-        };
+        no_eol: !text.ends_with('\n'),
     }
 }
 

@@ -7,6 +7,8 @@ use rune_kit::{
 
 use crate::lucide;
 
+pub const SUMMARY_MOTION: rune::Spring = rune::tok::motion::SNAP_EXIT;
+
 pub mod space {
     pub const XS: f32 = 2.0;
     pub const S: f32 = 4.0;
@@ -149,6 +151,7 @@ pub fn kit(dark: bool) -> Kit {
         radius: kit.radius.lg,
         padding: space::XL,
         title: Some(kit.ty.ui_medium),
+        ..DialogMetrics::kit(&kit)
     });
     kit.metrics.menu = Some(MenuMetrics {
         padding: space::S,

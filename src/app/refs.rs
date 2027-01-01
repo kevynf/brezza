@@ -91,7 +91,7 @@ fn fold_row(body: El, label: &str, key: String, open: bool, kit: &Kit) -> El {
         body.key(key.clone()),
         label,
         open,
-        move |state, open| {
+        move |state, open, _| {
             if let Some(tab) = state.tab_mut() {
                 tab.folds.refs.insert(key.clone(), open);
             }

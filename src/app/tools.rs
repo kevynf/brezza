@@ -16,7 +16,7 @@ use crate::model::{Head, RefKind};
 use crate::settings::Theme;
 use crate::tab::{Dialog as RepoDialog, RepoTab};
 
-use super::chrome::{bar_separator, choice, choice_group, divergence};
+use super::chrome::{choice, choice_group, divergence};
 use super::{GAP, Page, State, button, dialogs, icon_button, lucide};
 
 #[derive(Clone, Copy)]
@@ -198,7 +198,7 @@ impl State {
 fn tool_button(label: String, action: Action, kit: &Kit) -> El {
     Button::new(label)
         .variant(ButtonVariant::Ghost)
-        .on_press_tx(move |state: &mut State, tx| state.apply_tool(action.clone(), tx))
+        .on_press(move |state: &mut State, tx: &mut Tx| state.apply_tool(action.clone(), tx))
         .build(kit)
 }
 
@@ -210,7 +210,7 @@ pub(super) fn welcome_actions(kit: &Kit) -> El {
             Button::new(fl!("open-repository"))
                 .variant(ButtonVariant::Submit)
                 .icon(&lucide::FOLDER_OPEN)
-                .on_press_tx(State::pick_repository)
+                .on_press(State::pick_repository)
                 .build(kit)
                 .w(size::PAGE_ACTION)
                 .key("open-repository"),
@@ -224,7 +224,7 @@ pub(super) fn welcome_actions(kit: &Kit) -> El {
                 .into_iter()
                 .map(|(key, label, action)| {
                     Button::new(label)
-                        .on_press_tx(move |state: &mut State, tx| {
+                        .on_press(move |state: &mut State, tx: &mut Tx| {
                             state.apply_tool(action.clone(), tx)
                         })
                         .build(kit)
@@ -252,7 +252,7 @@ pub(super) fn toolbar(state: &State, tabs: El, kit: &Kit, overlays: &mut Vec<El>
                     fl!("show-sidebar")
                 },
             )
-            .on_press_tx(|state: &mut State, tx| state.apply_tool(Action::ToggleSidebar, tx))
+            .on_press(|state: &mut State, tx: &mut Tx| state.apply_tool(Action::ToggleSidebar, tx))
             .build(kit)
             .key("toggle-sidebar")
             .mr(space::S),
@@ -260,7 +260,7 @@ pub(super) fn toolbar(state: &State, tabs: El, kit: &Kit, overlays: &mut Vec<El>
         .child(tabs);
     if let Some(tab) = state.tab().filter(|tab| !tab.unavailable()) {
         if let Some(head) = head_button(tab, kit) {
-            bar = bar.child(head).child(toolbar_separator(kit));
+            bar = bar.child(head.mr(space::M));
         }
         let busy = tab.busy();
         if busy {
@@ -271,6 +271,7 @@ pub(super) fn toolbar(state: &State, tabs: El, kit: &Kit, overlays: &mut Vec<El>
                     .label(fl!("loading")),
             );
         }
+        let mut sync = row().items_center().gap(space::S);
         for (glyph, label, action, key) in [
             (
                 &lucide::REFRESH_CW,
@@ -291,22 +292,24 @@ pub(super) fn toolbar(state: &State, tabs: El, kit: &Kit, overlays: &mut Vec<El>
                 "push",
             ),
         ] {
-            bar = bar.child(
+            sync = sync.child(
                 icon_button(glyph, label)
                     .disabled(busy)
-                    .on_press_tx(move |state: &mut State, tx| state.apply_tool(action.clone(), tx))
+                    .on_press(move |state: &mut State, tx: &mut Tx| {
+                        state.apply_tool(action.clone(), tx)
+                    })
                     .build(kit)
                     .key(key),
             );
         }
         bar = bar
-            .child(stash_menu(state, busy, kit, overlays))
-            .child(toolbar_separator(kit));
+            .child(sync)
+            .child(stash_menu(state, busy, kit, overlays).mx(space::S));
     }
     let settings_open = matches!(state.tool_dialog, Some(Panel::Settings));
     let settings_button = icon_button(&lucide::SETTINGS, fl!("settings"))
         .expanded(settings_open)
-        .on_press_tx(|state: &mut State, tx| state.apply_tool(Action::Settings, tx))
+        .on_press(|state: &mut State, tx: &mut Tx| state.apply_tool(Action::Settings, tx))
         .build(kit)
         .key("settings");
     let mut popup = Popover::new("settings-popover")
@@ -325,12 +328,6 @@ pub(super) fn toolbar(state: &State, tabs: El, kit: &Kit, overlays: &mut Vec<El>
         ..PopoverMetrics::kit(&popup_kit)
     });
     bar.child(popup.build(&popup_kit, overlays))
-}
-
-fn toolbar_separator(kit: &Kit) -> El {
-    bar_separator(kit)
-        .h(size::TOP_BAR)
-        .mx((space::M - size::DIVIDER) * 0.5)
 }
 
 fn head_button(tab: &RepoTab, kit: &Kit) -> Option<El> {
@@ -383,7 +380,7 @@ fn stash_menu(state: &State, busy: bool, kit: &Kit, overlays: &mut Vec<El>) -> E
     let trigger = icon_button(&lucide::ARCHIVE, fl!("stash"))
         .disabled(busy)
         .expanded(open)
-        .on_press_tx(|state: &mut State, tx| state.apply_tool(Action::Stash, tx))
+        .on_press(|state: &mut State, tx: &mut Tx| state.apply_tool(Action::Stash, tx))
         .build(kit)
         .key("stash");
     let mut menu = Menu::new("stash-menu")
@@ -629,7 +626,9 @@ fn palette(state: &State, kit: &Kit) -> El {
                     .label_with(move |font, ink| {
                         text(label).font(font).color(ink).w_full().truncate()
                     })
-                    .on_press_tx(move |state: &mut State, tx| state.apply_tool(action.clone(), tx))
+                    .on_press(move |state: &mut State, tx: &mut Tx| {
+                        state.apply_tool(action.clone(), tx)
+                    })
                     .build(kit)
                     .key(format!("palette-{index}"))
             }),
@@ -670,7 +669,7 @@ fn settings(state: &State, kit: &Kit) -> El {
         themes = themes.child(choice(
             icon_button(glyph, label)
                 .pressed(selected)
-                .on_press_tx(move |state: &mut State, tx| {
+                .on_press(move |state: &mut State, tx: &mut Tx| {
                     state.settings.theme = theme;
                     tx.set_color_scheme(super::color_scheme(theme));
                 })
@@ -689,7 +688,7 @@ fn settings(state: &State, kit: &Kit) -> El {
                 Button::new(name)
                     .variant(ButtonVariant::Ghost)
                     .pressed(selected)
-                    .on_press_tx(move |state: &mut State, tx| {
+                    .on_press(move |state: &mut State, tx: &mut Tx| {
                         state.apply_tool(Action::Language(language), tx);
                         state.tool_dialog = Some(Panel::Settings);
                     })
@@ -761,7 +760,7 @@ fn clone_form(state: &State, kit: &Kit) -> (El, El) {
         .on_input_change(|state: &mut State, _| state.clone_form.name_edited = true);
     let choose = Button::new(fl!("choose-folder"))
         .icon(&lucide::FOLDER_OPEN)
-        .on_press_tx(|_: &mut State, tx| {
+        .on_press(|_: &mut State, tx: &mut Tx| {
             State::pick_folder(tx, fl!("choose-folder"), |state, path| {
                 if matches!(state.tool_dialog, Some(Panel::Clone)) {
                     state.clone_form.parent = Some(path);

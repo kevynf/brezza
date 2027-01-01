@@ -174,7 +174,7 @@ fn search(state: &State, kit: &Kit) -> El {
     if !state.search.text.is_empty() {
         field = field.child(
             icon_button(kit.glyph.clear, fl!("clear-commit-search"))
-                .on_press_tx(|state: &mut State, tx| {
+                .on_press(|state: &mut State, tx: &mut Tx| {
                     clear_search(state);
                     tx.focus_when_shown("commit-search", true);
                 })
@@ -347,7 +347,7 @@ fn row_lines(summary: &str, strong: bool, trailing: El, meta: El, kit: &Kit) -> 
         .child(meta)
 }
 
-fn caption(label: impl Into<String>, kit: &Kit) -> El {
+fn caption(label: impl rune::IntoTextStr, kit: &Kit) -> El {
     text(label)
         .font(kit.ty.small)
         .color(kit.c.text_muted)

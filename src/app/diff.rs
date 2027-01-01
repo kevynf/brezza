@@ -1,4 +1,6 @@
-use rune::{Color, El, GrowthSpec, Span, TextHighlight, TextStyle, Tx, col, icon, row, text};
+use rune::{
+    Align, Color, El, GrowthSpec, Span, TextHighlight, TextStyle, Tx, col, el, icon, row, text,
+};
 use rune_kit::syntax::{Syntax, SyntaxTheme};
 use rune_kit::{Button, ButtonVariant, Kit};
 use unicode_segmentation::UnicodeSegmentation;
@@ -9,7 +11,7 @@ use crate::git::protocol::{Command, FileSource};
 use crate::model::{ChangeKind, DiffBody, DiffLine, FileDiff, Hunk, LineKind};
 use crate::tab::{Dialog, OpenFile, RepoTab};
 
-use super::chrome::{banner, bar_separator, change_counts, choice, choice_group, empty, loading};
+use super::chrome::{banner, change_counts, choice, choice_group, empty, loading};
 use super::{
     GAP, State, SummaryLayout, active_file, edit, files, icon_button, lucide, menus, pane_header,
     working,
@@ -21,6 +23,21 @@ mod viewport;
 pub(super) use read::ReadOnly;
 pub(super) use viewport::{Layout, Viewport};
 
+pub(super) fn summary_height(tab: &RepoTab, file: &FileDiff) -> f32 {
+    let (headers, lines) = match tab.summary_hunks(file) {
+        Some(hunks) => (
+            hunks.len(),
+            hunks.iter().map(|h| h.lines.len()).sum::<usize>(),
+        ),
+        None => (
+            1,
+            file.stats()
+                .map_or(0, |(added, removed)| (added + removed) as usize),
+        ),
+    };
+    size::DIVIDER + headers as f32 * size::CONTROL + lines as f32 * size::LINE
+}
+
 pub(super) fn summary(
     tab: &RepoTab,
     file: &FileDiff,
@@ -31,11 +48,23 @@ pub(super) fn summary(
     let mut panel = col()
         .w_full()
         .border_sides([size::DIVIDER, 0.0, 0.0, 0.0], kit.c.border_weak);
-    let Some(hunks) = tab.summary_hunks(file) else {
+    let Some(hunks) = tab.file_hunks(file) else {
         return panel.child(match file.body {
             DiffBody::Binary => empty(fl!("binary-file"), kit),
             DiffBody::TooLarge => empty(fl!("file-too-large"), kit),
-            _ => loading(kit),
+            _ => {
+                let version = file.version;
+                let path = file.path.clone();
+                loading(kit)
+                    .min_h(summary_height(tab, file))
+                    .key(format!("pending:{version}"))
+                    .on_mount(move |state: &mut State, tx| {
+                        if let Some(tab) = state.tab_mut() {
+                            tab.request_hunks(source, &path, version);
+                        }
+                        tx.live_only();
+                    })
+            }
         });
     };
     let syntax = syntax_theme(kit);
@@ -88,7 +117,6 @@ pub(super) fn summary(
                     )),
             );
         }
-        let look = kit.clone();
         let gutter = Gutter::new(
             hunk.old_start
                 .saturating_add(hunk.old_len.saturating_sub(1))
@@ -111,22 +139,20 @@ pub(super) fn summary(
                     .map(|line| wrapped_unified_line(line, gutter, wrap, &syntax, kit)),
             );
         } else {
-            let version = file.version;
-            lines = lines.growth(GrowthSpec::default()).virtual_rows(
-                hunk.lines.len(),
-                size::LINE,
-                |_: &State, row| row.to_string().into(),
-                move |state: &State, row| {
-                    state
-                        .tab()
-                        .and_then(|tab| tab.summary_hunks(summary_file(tab, source, version)?))
-                        .and_then(|hunks| hunks.get(index))
-                        .and_then(|hunk| hunk.lines.get(row))
-                        .map_or_else(col, |line| {
-                            wrapped_unified_line(line, gutter, wrap, &syntax, &look)
-                        })
-                },
-            );
+            let hunks = hunks.clone();
+            let look = kit.clone();
+            lines = lines
+                .growth(GrowthSpec::default())
+                .virtual_rows(
+                    hunk.lines.len(),
+                    size::LINE,
+                    |_: &State, row| row.to_string().into(),
+                    move |_: &State, row| {
+                        wrapped_unified_line(&hunks[index].lines[row], gutter, wrap, &syntax, &look)
+                    },
+                )
+                .virtual_rows_version(())
+                .virtual_overscan(0.25, 0.1);
         }
         panel = panel.child(header).child(lines);
     }
@@ -176,12 +202,17 @@ impl Gutter {
             LineKind::Context => kit.c.text_faint,
             _ => kit.c.text_muted,
         };
-        row()
+        number
+            .map_or_else(el, |n| {
+                text(n.to_string())
+                    .font(diff_font(kit))
+                    .color(ink)
+                    .align(Align::End)
+                    .nowrap()
+            })
             .w(self.number + if leading { space::L } else { space::M })
             .h(height)
-            .justify_end()
             .a11y_hidden()
-            .children(number.map(|n| text(n.to_string()).font(diff_font(kit)).color(ink)))
     }
 
     pub(super) fn sign(self, kind: LineKind, height: f32, kit: &Kit) -> El {
@@ -190,12 +221,13 @@ impl Gutter {
             LineKind::Added => ("+", kit.c.success.fg),
             LineKind::Removed => ("-", kit.c.danger.fg),
         };
-        row()
+        text(sign)
+            .font(diff_font(kit))
+            .color(ink)
             .w(self.glyph + 2.0 * space::M)
             .h(height)
             .pl(space::M)
             .a11y_hidden()
-            .child(text(sign).font(diff_font(kit)).color(ink))
     }
 }
 
@@ -538,7 +570,11 @@ pub(super) fn toolbar(
     let file_buttons = files::action_buttons(tab, diff, file.source, "full-", kit);
     let show_menu = conflicts || hunks.is_some();
     let action_count = file_buttons.len() + usize::from(show_menu);
-    let separate_actions = action_count > 0 && (text_diff || has_navigation);
+    let action_gap = if action_count > 0 && (text_diff || has_navigation) {
+        space::M
+    } else {
+        0.0
+    };
     let position = (count > 0).then(|| {
         let at = file.change.unwrap_or_default().min(count - 1) + 1;
         format!("{at}/{count}")
@@ -550,12 +586,7 @@ pub(super) fn toolbar(
             rune::text::measure(position, &[], kit.ty.mono, None).0 + space::XS
         });
     let pair_width = if text_diff { buttons_width(2) } else { 0.0 };
-    let actions_width = buttons_width(action_count)
-        + if separate_actions {
-            size::DIVIDER + space::XS
-        } else {
-            0.0
-        };
+    let actions_width = buttons_width(action_count) + action_gap;
     let identity_width = width
         - 2.0 * space::S
         - [navigation_width, pair_width, pair_width, actions_width]
@@ -621,7 +652,7 @@ pub(super) fn toolbar(
             navigation = navigation.child(
                 icon_button(glyph, help)
                     .shortcut(shortcut)
-                    .on_press_tx(move |state, tx| {
+                    .on_press(move |state: &mut State, tx: &mut Tx| {
                         change(state, tx, forward);
                     })
                     .build(kit)
@@ -679,11 +710,11 @@ pub(super) fn toolbar(
             ));
         }
     }
-    let mut file_controls = row().items_center().gap(space::XS);
-    if separate_actions {
-        file_controls = file_controls.child(bar_separator(kit).h(size::CONTROL));
-    }
-    file_controls = file_controls.children(file_buttons);
+    let mut file_controls = row()
+        .items_center()
+        .gap(space::XS)
+        .ml(action_gap)
+        .children(file_buttons);
     if show_menu {
         let target = menus::FileMenu::Full(file.source, file.path.clone());
         file_controls = file_controls.child(menus::file_menu(

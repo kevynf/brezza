@@ -158,6 +158,21 @@ fn excluded(excludes: &mut Option<Excludes<'_>>, path: &Path, dir: bool) -> bool
 }
 
 impl Worker {
+    #[cfg(test)]
+    pub(crate) fn isolated() -> (Self, Sender<Reply>) {
+        let (replies, rx) = mpsc::channel();
+        (
+            Self {
+                tx: mpsc::channel().0,
+                writer: mpsc::channel().0,
+                rx,
+                next_id: 0,
+                _watchers: Arc::default(),
+            },
+            replies,
+        )
+    }
+
     pub fn spawn(wake: Wake, root: PathBuf) -> Self {
         let (tx, messages) = mpsc::channel();
         let (writer, commands) = mpsc::channel();

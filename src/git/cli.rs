@@ -300,6 +300,16 @@ fn execute(
     input: Option<&str>,
 ) -> Result<std::process::Output, GitError> {
     let mut process = Process::new("git");
+    #[cfg(test)]
+    process
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", root.join("empty.gitconfig"))
+        .env("GIT_CONFIG_COUNT", "0");
     process
         .current_dir(root)
         .args(args)
@@ -349,6 +359,22 @@ pub fn clone(url: &str, dir: &Path) -> Result<(), GitError> {
 
 pub fn init(dir: &Path) -> Result<(), GitError> {
     checked(execute(dir, &strings(&["init"]), None)?)
+}
+
+#[cfg(test)]
+pub(super) fn test_repository() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let args = strings(&["init", "--template=", "-q"]);
+    checked(execute(dir.path(), &args, None).unwrap()).unwrap();
+    for (key, value) in [
+        ("user.name", "Brezza Test"),
+        ("user.email", "test@example.org"),
+        ("core.autocrlf", "false"),
+    ] {
+        let args = strings(&["config", "--local", key, value]);
+        checked(execute(dir.path(), &args, None).unwrap()).unwrap();
+    }
+    dir
 }
 
 fn checked(output: std::process::Output) -> Result<(), GitError> {

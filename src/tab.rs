@@ -19,6 +19,9 @@ use crate::worktree::{read_file, worktree_path, write_file};
 
 const PREVIEW_DELAY: f64 = 0.18;
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Selection {
     Working,
@@ -408,6 +411,7 @@ pub struct RepoTab {
     pub active_file: Option<String>,
     pub(crate) folds: RepoFolds,
     pub(crate) overview_scroll: HashMap<Selection, Live<f32>>,
+    pub(crate) summary_first: HashMap<FileSource, usize>,
     pub(crate) history_scroll: Live<f32>,
     pub(crate) search_scroll: Live<f32>,
     pub scroll_to: Option<usize>,
@@ -430,6 +434,10 @@ impl RepoTab {
     ) -> Self {
         let mut worker = Worker::spawn(wake, path.clone());
         worker.send(Request::Refresh);
+        Self::with_worker(path, folds, history_scroll, worker)
+    }
+
+    fn with_worker(path: PathBuf, folds: RepoFolds, history_scroll: f32, worker: Worker) -> Self {
         Self {
             name: path
                 .file_name()
@@ -458,6 +466,7 @@ impl RepoTab {
             active_file: None,
             folds,
             overview_scroll: HashMap::from([(Selection::Working, Live::new(0.0))]),
+            summary_first: HashMap::new(),
             history_scroll: Live::new(history_scroll),
             search_scroll: Live::new(0.0),
             scroll_to: None,
@@ -472,9 +481,20 @@ impl RepoTab {
         }
     }
 
-    pub fn poll(&mut self, now: f64) -> (bool, Option<Duration>) {
+    #[cfg(test)]
+    pub(crate) fn isolated(
+        working: WorkingTree,
+    ) -> (Self, std::sync::mpsc::Sender<crate::git::worker::Reply>) {
+        let (worker, replies) = Worker::isolated();
+        let mut tab = Self::with_worker(working.root.clone(), RepoFolds::default(), 0.0, worker);
+        tab.working = Some(Arc::new(working));
+        (tab, replies)
+    }
+
+    pub fn poll(&mut self, now: f64) -> (bool, Option<Duration>, bool) {
         let replies: Vec<_> = self.worker.poll().collect();
         let changed = !replies.is_empty();
+        let mut hunks_loaded = false;
         for reply in replies {
             let id = reply.id;
             let preview = self.previews.remove(&id);
@@ -511,6 +531,7 @@ impl RepoTab {
                 Ok(Response::Hunks { version, hunks }) => {
                     self.hunks_requested.remove(&version);
                     self.hunks.insert(version, hunks);
+                    hunks_loaded = true;
                 }
                 Ok(Response::Paths { commit, paths }) => {
                     self.all_paths = Some((commit, paths));
@@ -534,7 +555,7 @@ impl RepoTab {
                 Err(error) => self.fail(id, preview, error),
             }
         }
-        (changed, self.schedule_previews(now))
+        (changed, self.schedule_previews(now), hunks_loaded)
     }
 
     fn apply_file(
@@ -845,6 +866,11 @@ impl RepoTab {
         self.hunks.get(&version).map(|hunks| hunks.as_slice())
     }
 
+    #[cfg(test)]
+    pub(crate) fn requested_hunks(&self) -> &HashSet<u64> {
+        &self.hunks_requested
+    }
+
     pub fn summary_groups(&self) -> impl Iterator<Item = (FileSource, &[FileDiff])> {
         let mut groups = [None; 4];
         match self.selection {
@@ -913,6 +939,9 @@ impl RepoTab {
             })
             .collect::<Vec<_>>()
         {
+            if open {
+                self.set_summary_section_open(source, true);
+            }
             self.folds
                 .files
                 .entry(source.into())
@@ -933,44 +962,14 @@ impl RepoTab {
         }
     }
 
-    pub(crate) fn missing_summary_hunks(&self) -> impl Iterator<Item = (FileSource, &FileDiff)> {
-        let total = self.summary_groups().map(|(_, files)| files.len()).sum();
-        self.summary_groups()
-            .filter(|&(source, files)| self.summary_section_open(source, files.len()))
-            .flat_map(|(source, files)| files.iter().map(move |file| (source, file)))
-            .filter(move |&(source, file)| {
-                matches!(file.body, DiffBody::Pending)
-                    && !self.hunks.contains_key(&file.version)
-                    && self.summary_file_open(source, file, total)
-            })
-    }
-
-    pub fn request_summary_hunks(&mut self) {
-        let requested: Vec<_> = self
-            .missing_summary_hunks()
-            .filter(|(_, file)| !self.hunks_requested.contains(&file.version))
-            .map(|(source, file)| (source, file.clone()))
-            .collect();
-        for (source, file) in requested {
-            self.hunks(source, &file);
-        }
-    }
-
-    pub fn hunks(&mut self, source: FileSource, file: &FileDiff) -> Option<Arc<Vec<Hunk>>> {
-        if let DiffBody::Text(hunks) = &file.body {
-            return Some(hunks.clone());
-        }
-        if let Some(hunks) = self.hunks.get(&file.version) {
-            return Some(hunks.clone());
-        }
-        if self.hunks_requested.insert(file.version) {
+    pub fn request_hunks(&mut self, source: FileSource, path: &str, version: u64) {
+        if !self.hunks.contains_key(&version) && self.hunks_requested.insert(version) {
             self.worker.send(Request::Hunks {
                 source,
-                path: file.path.clone(),
-                version: file.version,
+                path: path.to_owned(),
+                version,
             });
         }
-        None
     }
 
     fn prune_hunks(&mut self) {
@@ -1343,6 +1342,7 @@ impl RepoTab {
         if self.selection != selection {
             self.open_files.clear();
             self.active_file = None;
+            self.summary_first.clear();
         }
         self.selection = selection;
         self.overview_scroll

@@ -1,4 +1,4 @@
-use rune::{El, Icon, ScrollSpec, TextEdit, col, el, row, text, text_input};
+use rune::{El, Icon, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input};
 use rune_kit::{Button, ButtonVariant, Checkbox, Dialog, Kit, ScrollBar, SegmentedControl};
 
 use crate::design::{danger_button_kit, segmented_kit, size, space};
@@ -38,13 +38,13 @@ pub(super) fn exit(root: El, state: &State, kit: &Kit) -> El {
     let discard = Button::new(fl!("discard-all-exit"))
         .variant(ButtonVariant::Submit)
         .icon(&lucide::TRASH_2)
-        .on_press_tx(|state: &mut State, tx| state.finish_close(tx, false))
+        .on_press(|state: &mut State, tx: &mut Tx| state.finish_close(tx, false))
         .build(&danger_button_kit(kit))
         .key("close-discard");
     let save = Button::new(fl!("save-all-exit"))
         .variant(ButtonVariant::Submit)
         .icon(&lucide::FILE_CHECK)
-        .on_press_tx(|state: &mut State, tx| state.finish_close(tx, true))
+        .on_press(|state: &mut State, tx: &mut Tx| state.finish_close(tx, true))
         .build(kit)
         .key("close-save");
     let content = unsaved_notice(state.dirty_count(), state.exit_error.as_deref(), kit);
@@ -248,13 +248,13 @@ pub(super) fn render(root: El, state: &State, tab: &RepoTab, kit: &Kit) -> El {
             let discard = Button::new(fl!("discard"))
                 .variant(ButtonVariant::Submit)
                 .icon(&lucide::TRASH_2)
-                .on_press(|state| resolve_unsaved(state, UnsavedChoice::Discard))
+                .on_press(|state: &mut State| resolve_unsaved(state, UnsavedChoice::Discard))
                 .build(&danger_button_kit(kit))
                 .key("unsaved-discard");
             let save = Button::new(fl!("save"))
                 .variant(ButtonVariant::Submit)
                 .icon(&lucide::FILE_CHECK)
-                .on_press(|state| resolve_unsaved(state, UnsavedChoice::Save))
+                .on_press(|state: &mut State| resolve_unsaved(state, UnsavedChoice::Save))
                 .build(kit)
                 .key("unsaved-save");
             (

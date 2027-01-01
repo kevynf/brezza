@@ -7,10 +7,10 @@ use rune::{
 };
 use rune_kit::{Button, Kit, SplitPane};
 
-use crate::design::{size, space};
+use crate::design::{SUMMARY_MOTION, size, space};
 use crate::git::protocol::FileSource;
 use crate::git::worker::Wake;
-use crate::model::{Conflict, FileDiff, LAZY_LIMIT};
+use crate::model::{Conflict, FOLD_FILES, FileDiff};
 use crate::settings::{Settings, Theme, storage, window::SavedWindow};
 use crate::tab::{ListView, OpenFile, RepoTab, Selection};
 use crate::{fl, i18n, lucide};
@@ -26,6 +26,9 @@ mod menus;
 mod refs;
 mod tools;
 mod working;
+
+#[cfg(test)]
+mod tests;
 
 use chrome::{
     Tab, button, disclosure_icon, icon_button, pane, pane_header, row_action, tab_close,
@@ -262,8 +265,12 @@ impl State {
     fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
         self.now = now;
         let mut changed = self.poll_job();
-        for tab in self.tabs.iter_mut().filter_map(Page::repo_mut) {
-            let (ready, wait) = tab.poll(now);
+        for (index, page) in self.tabs.iter_mut().enumerate() {
+            let Some(tab) = page.repo_mut() else { continue };
+            let (ready, wait, hunks_loaded) = tab.poll(now);
+            if hunks_loaded && index == self.settings.active && tab.active_file.is_none() {
+                animate_summary(tab, tx);
+            }
             changed |= ready;
             if let Some(wait) = wait {
                 tx.wake_after(wait);
@@ -324,9 +331,6 @@ impl State {
             self.search = TextEdit::new(&tab.filter);
         }
         self.files.refresh(tab, &mut self.settings);
-        if tab.active_file.is_none() {
-            tab.request_summary_hunks();
-        }
         tab.visible_commits();
         history::scroll_to(tab, &mut self.shown_history, tx);
         let active = active_file(tab);
@@ -337,7 +341,7 @@ impl State {
             .then(|| (file.source, diff.clone()))
         });
         if let Some((source, diff)) = pending {
-            tab.hunks(source, &diff);
+            tab.request_hunks(source, &diff.path, diff.version);
         }
         let edit_changed = edit::sync(&mut self.editor, tab);
         let active = active_file(tab);
@@ -549,6 +553,7 @@ fn active_file(tab: &RepoTab) -> Option<&OpenFile> {
 #[derive(Clone, Copy)]
 struct SummaryLayout<'a> {
     width: f32,
+    height: f32,
     kit: &'a Kit,
 }
 
@@ -563,7 +568,8 @@ fn file_group(
 ) -> El {
     let kit = layout.kit;
     let open = tab.summary_section_open(source, files.len());
-    let disclosure = row_action(
+    let key = format!("summary-group:{source:?}");
+    let disclosure = chrome::nav_disclosure(
         row()
             .grow(1.0)
             .w(0.0)
@@ -571,15 +577,10 @@ fn file_group(
             .min_h(size::CONTROL)
             .items_center()
             .gap(space::S)
-            .role("button")
-            .label(title.clone())
-            .expanded(open)
-            .focusable(true)
-            .cursor(rune::Cursor::Pointer)
-            .key(format!("summary-group:{source:?}"))
+            .key(key.clone())
             .child(disclosure_icon(open, kit))
             .child(
-                text(title)
+                text(title.clone())
                     .font(kit.ty.ui)
                     .color(kit.c.text_muted)
                     .min_w(0.0)
@@ -590,55 +591,69 @@ fn file_group(
                     .font(kit.ty.mono)
                     .color(kit.c.text_faint),
             ),
-        move |state| {
+        &title,
+        open,
+        move |state, target, tx| {
             if let Some(tab) = state.tab_mut() {
-                tab.set_summary_section_open(source, !open);
+                tx.keep_on_screen(key.clone());
+                tab.set_summary_section_open(source, target);
             }
         },
+        kit,
     );
-    let mut group = col().w_full().gap(space::M).child(
-        row()
-            .w_full()
-            .flex_wrap()
-            .justify_end()
-            .px(space::S)
-            .items_center()
-            .gaps(space::XS, space::M)
-            .child(kit.focus_ring(disclosure, size::DIVIDER, 0.0))
-            .child(
-                row()
-                    .w_fit()
-                    .shrink()
-                    .min_w(0.0)
-                    .items_center()
-                    .justify_end()
-                    .flex_wrap()
-                    .gaps(space::XS, space::M)
-                    .children(actions),
-            ),
-    );
+    let mut group = col()
+        .key(format!("summary-section:{source:?}"))
+        .w_full()
+        .gap(space::M)
+        .clip_soft(0.0)
+        .child(
+            row()
+                .w_full()
+                .flex_wrap()
+                .justify_end()
+                .px(space::S)
+                .items_center()
+                .gaps(space::XS, space::M)
+                .child(disclosure)
+                .child(
+                    row()
+                        .w_fit()
+                        .shrink()
+                        .min_w(0.0)
+                        .items_center()
+                        .justify_end()
+                        .flex_wrap()
+                        .gaps(space::XS, space::M)
+                        .children(actions),
+                ),
+        );
     if open {
         let total = tab.summary_groups().map(|(_, files)| files.len()).sum();
-        if files.len() > LAZY_LIMIT {
+        if files.len() > FOLD_FILES {
             return group.child(files::virtual_summary_cards(
-                tab,
-                files.len(),
-                source,
-                total,
-                layout,
-                file_menu,
+                tab, files, source, total, layout, file_menu,
             ));
         }
+        let mut cards = col()
+            .key(format!("summary-files:{source:?}"))
+            .w_full()
+            .gap(space::M)
+            .growth(rune::GrowthSpec::default());
         for file in files {
-            group = group.child(files::detail_section(
-                tab,
-                file,
-                source,
-                total,
-                layout,
-                file_menu(tab, file, kit),
-            ));
+            cards = cards.child(
+                files::detail_section(
+                    tab,
+                    file,
+                    source,
+                    tab.summary_file_open(source, file, total),
+                    true,
+                    layout,
+                    file_menu(tab, file, kit),
+                )
+                .fold_glide(SUMMARY_MOTION),
+            );
         }
+        group = group.child(cards);
     }
     group
 }
@@ -885,6 +900,7 @@ fn repository_workspace(
             tab,
             SummaryLayout {
                 width: detail_width - 2.0 * PADDING,
+                height: cx.window_size().1,
                 kit,
             },
             overlays,
@@ -1041,6 +1057,18 @@ fn document(content: El, kit: &Kit) -> El {
     document_scroll(content).scroll_bar(kit)
 }
 
+fn animate_summary(tab: &RepoTab, tx: &mut Tx) {
+    tx.animated();
+    if tab.overview_scroll[&tab.selection].get() <= 0.0 {
+        tx.keep_on_screen("overview-content");
+    } else if let Some((source, file)) = tab.summary_groups().find_map(|(source, files)| {
+        let first = *tab.summary_first.get(&source)?;
+        (first > 0).then_some((source, files.get(first)?))
+    }) {
+        tx.keep_on_screen(format!("detail:{source:?}:{}", file.path));
+    }
+}
+
 fn overview(state: &State, tab: &RepoTab, layout: SummaryLayout<'_>, overlays: &mut Vec<El>) -> El {
     use rune_kit::ScrollBar;
 
@@ -1051,14 +1079,16 @@ fn overview(state: &State, tab: &RepoTab, layout: SummaryLayout<'_>, overlays: &
         ),
         Selection::Commit(_) => (history::details(tab, layout), tab.detail.is_some()),
     };
-    if !ready || (tab.error.is_none() && tab.missing_summary_hunks().next().is_some()) {
+    if !ready {
         return document(content, layout.kit);
     }
     let key = format!("overview-scroll:{}:{:?}", tab.path.display(), tab.selection);
     let saved = tab.overview_scroll[&tab.selection].clone();
     let y = saved.get();
-    document_scroll(content)
+    document_scroll(content.key("overview-content"))
+        .scroll_anchor()
         .key(key.clone())
+        .token_motion(SUMMARY_MOTION)
         .on_mount(move |_: &mut State, tx| {
             if y > 0.0 {
                 tx.scroll_to_instant(key.clone(), 0.0, y);
@@ -1170,8 +1200,9 @@ fn file_tabs(tab: &RepoTab, cx: &Cx<State>, kit: &Kit) -> El {
         ] {
             bar = bar.child(
                 icon_button(glyph, label)
-                    .on_press(move |state: &mut State| {
+                    .on_press(move |state: &mut State, tx: &mut Tx| {
                         if let Some(tab) = state.tab_mut() {
+                            animate_summary(tab, tx);
                             tab.set_summary_folds(open);
                         }
                     })

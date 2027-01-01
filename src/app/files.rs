@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
 
-use rune::{Cursor, El, GrowthSpec, ScrollSpec, col, el, icon, row, text};
+use rune::{Cursor, El, GrowthSpec, ScrollSpec, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, ScrollBar};
 
 use crate::design;
@@ -399,12 +399,12 @@ pub(super) fn detail_section(
     tab: &RepoTab,
     file: &FileDiff,
     source: FileSource,
-    total: usize,
+    open: bool,
+    render_diff: bool,
     layout: SummaryLayout<'_>,
     menu: Option<El>,
 ) -> El {
     let kit = layout.kit;
-    let open = tab.summary_file_open(source, file, total);
     let mut body = row()
         .min_h(design::size::HEADER)
         .items_center()
@@ -417,16 +417,18 @@ pub(super) fn detail_section(
         body = body.child(change_counts(added, removed, kit));
     }
     let path = file.path.clone();
+    let key = format!("detail:{source:?}:{path}");
     let toggle = nav_disclosure(
-        body.key(format!("detail:{source:?}:{path}"))
+        body.key(key.clone())
             .grow(1.0)
             .w(0.0)
             .min_w(design::size::TAB_MIN_CLOSE + design::size::CONTROL)
             .help(path.clone()),
         &file.path,
         open,
-        move |state, open| {
+        move |state, open, tx| {
             if let Some(tab) = state.tab_mut() {
+                tx.keep_on_screen(key.clone());
                 tab.set_summary_file_open(source, path.clone(), open);
             }
         },
@@ -457,14 +459,19 @@ pub(super) fn detail_section(
         .child(actions);
     let mut contents = col().w_full().child(header);
     if open {
-        contents = contents.child(diff::summary(tab, file, source, layout));
+        let body = if render_diff {
+            diff::summary(tab, file, source, layout)
+        } else {
+            el().w_full().h(diff::summary_height(tab, file))
+        };
+        contents = contents.child(body);
     }
     file_card(contents, kit).key(format!("summary-card:{source:?}:{}", file.path))
 }
 
 pub(super) fn virtual_summary_cards(
     tab: &RepoTab,
-    count: usize,
+    files: &[FileDiff],
     source: FileSource,
     total: usize,
     layout: SummaryLayout<'_>,
@@ -472,7 +479,23 @@ pub(super) fn virtual_summary_cards(
 ) -> El {
     let kit = layout.kit.clone();
     let width = layout.width;
+    let viewport = layout.height;
+    let count = files.len();
     let height = design::size::HEADER + 2.0 * design::size::DIVIDER + design::space::M;
+    let first = tab
+        .summary_first
+        .get(&source)
+        .copied()
+        .unwrap_or(0)
+        .min(count - 1);
+    let mut end = first + 1;
+    let mut remaining = 2.0 * viewport;
+    while end < count && remaining > 0.0 {
+        remaining -= height + summary_body_height(tab, source, &files[end], total);
+        end += 1;
+    }
+    let bodies = first.saturating_sub(1)..end;
+    let cards = bodies.start..first + 1 + (2.0 * viewport / height).ceil() as usize;
     col()
         .key(format!("summary-files:{source:?}"))
         .w_full()
@@ -493,19 +516,44 @@ pub(super) fn virtual_summary_cards(
                     } else {
                         0.0
                     };
-                    col().w_full().pb(gap).child(detail_section(
-                        tab,
-                        file,
-                        source,
-                        total,
-                        SummaryLayout { kit: &kit, width },
-                        file_menu(tab, file, &kit),
-                    ))
+                    if !cards.contains(&index) {
+                        return col().w_full().h(height - design::space::M + gap);
+                    }
+                    col()
+                        .w_full()
+                        .pb(gap)
+                        .fold_glide(design::SUMMARY_MOTION)
+                        .child(detail_section(
+                            tab,
+                            file,
+                            source,
+                            tab.summary_file_open(source, file, total),
+                            bodies.contains(&index),
+                            SummaryLayout {
+                                kit: &kit,
+                                width,
+                                height: viewport,
+                            },
+                            file_menu(tab, file, &kit),
+                        ))
                 })
             },
         )
         .virtual_rows_version((&tab.path, source, tab.file_list_revision))
-        .virtual_overscan(0.5, 0.25)
+        .virtual_overscan(0.0, 0.0)
+        .on_visible_rows(move |state: &mut State, range| {
+            let Some(tab) = state.tab_mut() else {
+                return false;
+            };
+            tab.summary_first.insert(source, range.start).unwrap_or(0) != range.start
+        })
+}
+
+fn summary_body_height(tab: &RepoTab, source: FileSource, file: &FileDiff, total: usize) -> f32 {
+    if !tab.summary_file_open(source, file, total) {
+        return 0.0;
+    }
+    diff::summary_height(tab, file)
 }
 
 fn summary_file_at(
@@ -546,7 +594,7 @@ pub(super) fn action_buttons(
         buttons.push(
             icon_button(glyph, help)
                 .disabled(tab.busy())
-                .on_press_tx(move |state: &mut State, tx| {
+                .on_press(move |state: &mut State, tx: &mut Tx| {
                     if state.tab().is_some_and(|tab| !tab.busy()) {
                         menus::execute(state, tx, action.clone());
                     }
@@ -612,7 +660,7 @@ fn disclosure(element: El, key: &str, label: &str, open: bool, kit: &Kit) -> El 
         element,
         label,
         open,
-        move |state, open| {
+        move |state, open, _| {
             let Some(path) = state.tab().map(|tab| tab.path.clone()) else {
                 return;
             };

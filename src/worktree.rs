@@ -5,6 +5,9 @@ use crate::git::protocol::GitError;
 
 static TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(test)]
+mod tests;
+
 pub fn url_name(url: &str) -> String {
     let url = url.trim().trim_end_matches(['/', '\\']);
     let name = url.rsplit(['/', '\\', ':']).next().unwrap_or_default();

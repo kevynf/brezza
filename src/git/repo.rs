@@ -149,6 +149,9 @@ pub struct Repo {
     diffs: Cache,
 }
 
+#[cfg(test)]
+mod tests;
+
 impl Repo {
     pub fn open(path: &Path) -> Result<Self, GitError> {
         let mut repo = gix::discover(path).map_err(open_error)?;

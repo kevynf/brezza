@@ -53,7 +53,7 @@ pub(super) fn view(
     }
     body = body.child(commit_box(state, tab, working, kit));
     if working.is_clean() {
-        body = body.child(empty(fl!("no-changes"), kit));
+        return body.child(empty(fl!("no-changes"), kit));
     }
     for (section, label, files) in [
         (
