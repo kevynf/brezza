@@ -103,7 +103,7 @@ dependencies = [
 
 [[package]]
 name = "brezza"
-version = "0.0.0-exp.1"
+version = "0.0.0-exp.2"
 dependencies = [
  "ahash",
  "gix",
